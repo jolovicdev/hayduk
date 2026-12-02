@@ -1,0 +1,64 @@
+#!/usr/bin/make -f
+
+include /usr/share/dpkg/pkg-info.mk
+
+export GOPROXY = off
+export GOSUMDB = off
+export GOTOOLCHAIN = local
+export CGO_ENABLED = 1
+export GOCACHE = $(CURDIR)/.gocache
+export DEB_BUILD_MAINT_OPTIONS = hardening=+all
+
+CGO_CPPFLAGS := $(shell dpkg-buildflags --get CPPFLAGS)
+CGO_CFLAGS   := $(shell dpkg-buildflags --get CFLAGS)
+CGO_CXXFLAGS := $(shell dpkg-buildflags --get CXXFLAGS)
+CGO_LDFLAGS  := $(shell dpkg-buildflags --get LDFLAGS)
+export CGO_CPPFLAGS CGO_CFLAGS CGO_CXXFLAGS CGO_LDFLAGS
+
+# Use vendored Go dependencies when present (standard offline orig tarball).
+ifneq (,$(wildcard $(CURDIR)/vendor))
+GO_MOD_FLAG := -mod=vendor
+endif
+
+UPSTREAM_VERSION := $(firstword $(subst +, ,$(subst ~, ,$(DEB_VERSION_UPSTREAM))))
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	go build $(GO_MOD_FLAG) \
+		-trimpath \
+		-buildmode=pie \
+		-ldflags "-X main.version=$(UPSTREAM_VERSION) -linkmode=external -extldflags '$(CGO_LDFLAGS)'" \
+		-o $(CURDIR)/hayduk \
+		./cmd/hayduk
+
+override_dh_auto_test:
+ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
+	go test $(GO_MOD_FLAG) ./...
+endif
+
+override_dh_auto_install:
+	install -D -m 0755 $(CURDIR)/hayduk \
+		$(CURDIR)/debian/hayduk/usr/bin/hayduk
+	install -D -m 0644 $(CURDIR)/ui/public/favicon.svg \
+		$(CURDIR)/debian/hayduk/usr/share/icons/hicolor/scalable/apps/hayduk.svg
+	install -D -m 0644 $(CURDIR)/packaging/hayduk-symbolic.svg \
+		$(CURDIR)/debian/hayduk/usr/share/icons/hicolor/symbolic/apps/hayduk-symbolic.svg
+	install -D -m 0644 $(CURDIR)/packaging/hayduk.desktop \
+		$(CURDIR)/debian/hayduk/usr/share/applications/hayduk.desktop
+
+# Go emits compressed DWARF sections that dwz cannot recompress.
+override_dh_dwz:
+
+override_dh_gencontrol:
+	@go_pkg=$$(dpkg-query -S $$(readlink -f $$(command -v go)) 2>/dev/null | cut -d: -f1 | head -n1); \
+	go_src=""; \
+	if [ -n "$$go_pkg" ]; then \
+		go_src=$$(dpkg-query -f '$${source:Package} (= $${source:Version})' -W "$$go_pkg" 2>/dev/null || true); \
+	fi; \
+	dh_gencontrol -- -Vmisc:Built-Using="$$go_src"
+
+override_dh_auto_clean:
+	rm -rf $(CURDIR)/hayduk $(CURDIR)/.gocache
+	dh_auto_clean

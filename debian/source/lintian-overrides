@@ -1,0 +1,5 @@
+# Full unminified TypeScript/SolidJS sources live in ui/src/ in the same
+# source tree; internal/server/dist/ is pre-rendered upstream for go:embed so
+# Go builds run completely offline without Node.js (see debian/README.source).
+hayduk source: source-is-missing [internal/server/dist/assets/index-*.js]
+hayduk source: source-contains-prebuilt-javascript-object [internal/server/dist/assets/index-*.js]
