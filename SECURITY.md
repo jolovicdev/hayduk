@@ -43,6 +43,8 @@ is not required.
 
 - Never run `msfrpcd` with `-S` (SSL disabled) on a non-loopback address;
   enable TLS on `msfrpcd` and check **Use SSL** in Hayduk's connect dialog.
+- Browser file transfers and inline screenshots stream directly over
+  Meterpreter channels without staging files on the `msfrpcd` host's disk.
 
 ### The lab in scripts/msf
 
