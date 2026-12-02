@@ -1,0 +1,30 @@
+hayduk for Debian / Kali Linux
+==============================
+
+1. Offline Go dependency vendoring
+----------------------------------
+Hayduk has only four direct/transitive Go module dependencies
+(github.com/gorilla/websocket, github.com/jolovicdev/go-msf/v2,
+github.com/vmihailenco/msgpack/v5, and github.com/vmihailenco/tagparser/v2).
+Because github.com/jolovicdev/go-msf/v2 is not yet packaged separately in
+Debian or Kali, the Debian .orig.tar.xz source tarball includes a vendor/
+directory generated from go.mod via:
+
+    go mod vendor
+
+debian/rules builds completely offline (GOPROXY=off, GOSUMDB=off,
+GOTOOLCHAIN=local) and automatically passes -mod=vendor whenever vendor/ is
+present. Use scripts/deb/build.sh to generate a reproducible vendored
+orig tarball and build source + binary packages offline.
+
+2. Embedded frontend bundle (internal/server/dist)
+--------------------------------------------------
+The compiled web UI embedded into the Go binary via go:embed lives in
+internal/server/dist/. Its complete unminified TypeScript, SolidJS, and CSS
+sources live in ui/src/ in the same source tree.
+
+Upstream commits internal/server/dist/ alongside ui/src/ so Go builds do not
+require Node.js or network access during package builds. To regenerate
+internal/server/dist/ from ui/src/ (requires Node.js 22+ and npm):
+
+    make ui

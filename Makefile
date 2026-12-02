@@ -1,4 +1,4 @@
-.PHONY: all build test ui gen dev integration gen-check
+.PHONY: all build test ui gen dev integration gen-check deb
 
 all: build
 
@@ -33,3 +33,6 @@ integration:
 
 gen-check: gen
 	git diff --exit-code ui/src/protocol/types.ts
+
+deb:
+	./scripts/deb/build.sh
