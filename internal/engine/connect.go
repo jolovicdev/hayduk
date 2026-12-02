@@ -324,6 +324,7 @@ func (e *Engine) bootstrap(ctx context.Context, p protocol.ConnectParams, gen ui
 	e.modInfoCache = nil
 	e.modOptionsCache = nil
 	e.modPayloadsCache = nil
+	e.modMetaInflight = nil
 	e.hosts = hostStates(hosts)
 	e.services = serviceStates(services)
 	e.creds = credStates(creds)
@@ -459,6 +460,7 @@ func (e *Engine) DisconnectAs(operator string) {
 	e.modInfoCache = nil
 	e.modOptionsCache = nil
 	e.modPayloadsCache = nil
+	e.modMetaInflight = nil
 	if e.conn.Status != "disconnected" {
 		e.conn.Status = "disconnected"
 		e.conn.Error = ""

@@ -420,9 +420,55 @@ func TestModuleMetadataCacheAvoidsDuplicateRPCsAndClearsOnDisconnect(t *testing.
 	}
 	e.Disconnect()
 	e.mu.Lock()
-	cleared := len(e.modInfoCache) == 0 && len(e.modOptionsCache) == 0 && len(e.modPayloadsCache) == 0
+	cleared := len(e.modInfoCache) == 0 && len(e.modOptionsCache) == 0 && len(e.modPayloadsCache) == 0 && len(e.modMetaInflight) == 0
 	e.mu.Unlock()
 	if !cleared {
 		t.Fatal("module metadata caches were not cleared on disconnect")
+	}
+}
+
+func TestModuleMetadataInflightClearedOnReconnect(t *testing.T) {
+	fake := stdFake()
+	started := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var calls int32
+	fake.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+		n := atomic.AddInt32(&calls, 1)
+		if n == 1 {
+			started <- struct{}{}
+			<-releaseFirst
+			return nil, context.Canceled
+		}
+		return map[string]interface{}{"name": "Fresh", "rank": "excellent"}, nil
+	})
+	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{}, nil
+	})
+
+	e := connectedEngine(t, fake)
+	params := json.RawMessage(`{"type":"exploit","name":"unix/ftp/vsftpd_234_backdoor"}`)
+
+	firstDone := make(chan *protocol.ErrorBody, 1)
+	go func() {
+		_, eb := e.Exec(context.Background(), "", protocol.MethodModuleInfo, params)
+		firstDone <- eb
+	}()
+	<-started
+
+	// Disconnect and immediately reconnect while the first RPC is still blocked.
+	// Without clearing modMetaInflight, the second call joins the canceled first flight.
+	e.Disconnect()
+	if err := e.Connect(context.Background(), protocol.ConnectParams{Host: "127.0.0.1"}); err != nil {
+		t.Fatalf("reconnect: %+v", err)
+	}
+	raw, eb := e.Exec(context.Background(), "", protocol.MethodModuleInfo, params)
+	close(releaseFirst)
+	<-firstDone
+	if eb != nil {
+		t.Fatalf("reconnected module.info joined stale flight: %+v", eb)
+	}
+	var info protocol.ModuleInfoPayload
+	if err := json.Unmarshal(raw, &info); err != nil || info.Name != "Fresh" {
+		t.Fatalf("unexpected info after reconnect: %s (%v)", raw, err)
 	}
 }
