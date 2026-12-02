@@ -43,6 +43,8 @@ override_dh_auto_install:
 		$(CURDIR)/debian/hayduk/usr/bin/hayduk
 	install -D -m 0644 $(CURDIR)/ui/public/favicon.svg \
 		$(CURDIR)/debian/hayduk/usr/share/icons/hicolor/scalable/apps/hayduk.svg
+	install -D -m 0644 $(CURDIR)/packaging/hayduk-symbolic.svg \
+		$(CURDIR)/debian/hayduk/usr/share/icons/hicolor/symbolic/apps/hayduk-symbolic.svg
 	install -D -m 0644 $(CURDIR)/packaging/hayduk.desktop \
 		$(CURDIR)/debian/hayduk/usr/share/applications/hayduk.desktop
 
