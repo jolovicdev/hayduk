@@ -113,12 +113,7 @@ type ConnectionState struct {
 	Username   string `json:"username"`
 	MSFVersion string `json:"msfVersion"`
 	Workspace  string `json:"workspace"`
-	// FileStaging is "local" when this process shares a filesystem with
-	// msfrpcd and browser file transfers can be staged through it, "remote"
-	// otherwise. Remote links keep pure-RPC tools; downloads then report the
-	// path on the msfrpcd host instead of returning bytes.
-	FileStaging string `json:"fileStaging,omitempty"`
-	Error       string `json:"error,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 type HostState struct {
@@ -472,14 +467,14 @@ const (
 	// MethodSessionFsList lists a remote directory through the session's
 	// meterpreter channel and returns structured rows.
 	MethodSessionFsList = "session.fs_list"
-	// MethodSessionFileDownload returns the file's bytes when msfrpcd shares
-	// this filesystem, and the msfrpcd-side path otherwise.
+	// MethodSessionFileDownload streams a remote file's bytes back to the
+	// browser directly over the Meterpreter session channel.
 	MethodSessionFileDownload = "session.file_download"
-	// MethodSessionFileUpload stages browser bytes on the shared filesystem
-	// and pushes them through the session. Requires local file staging.
+	// MethodSessionFileUpload writes browser bytes directly to a remote file
+	// over the Meterpreter session channel.
 	MethodSessionFileUpload = "session.file_upload"
-	// MethodSessionScreenshot captures the remote screen; bytes ride back
-	// only with local file staging.
+	// MethodSessionScreenshot captures the remote screen and returns inline
+	// JPEG bytes over the Meterpreter session channel.
 	MethodSessionScreenshot = "session.screenshot"
 	// MethodSessionPost runs a post module through the session channel so
 	// its output streams into the interact transcript.
@@ -680,9 +675,8 @@ type SessionFileRefParams struct {
 	Path string `json:"path"`
 }
 
-// FileTransferPayload carries a captured file back to the browser. DataBase64
-// is set only when the bytes could be staged locally; otherwise SavedPath
-// names where the file landed on the msfrpcd host.
+// FileTransferPayload carries a downloaded file or screenshot back to the
+// browser directly over the Meterpreter session channel.
 type FileTransferPayload struct {
 	Filename   string `json:"filename"`
 	DataBase64 string `json:"dataBase64,omitempty"`

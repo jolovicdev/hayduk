@@ -351,7 +351,6 @@ table.dt .amb { color: var(--amb); font-family: var(--mono); font-size: 12px; }
 }
 
 .tools-fs { display: grid; gap: 8px; }
-.fs-note { font: 400 11.5px/1.5 var(--sans); color: var(--tx2); margin: 0; }
 .fsname { display: inline-flex; align-items: center; gap: 7px; color: var(--tx0); }
 .fsname i, .fsdir i { color: var(--tx2); }
 .fsdir {

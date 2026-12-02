@@ -18,7 +18,6 @@ import type { FileTransferPayload, FsEntry, FsListPayload } from "../protocol/ty
 export function InteractView() {
   const session = () => campaignState().sessions[interactSID()];
   const isMeterpreter = () => session()?.type === "meterpreter";
-  const localFiles = () => campaignState().connection.fileStaging === "local";
   const placeholder = () => isMeterpreter()
     ? "type a meterpreter command"
     : "type a shell command";
@@ -140,14 +139,12 @@ export function InteractView() {
       const res = await ws.command<FileTransferPayload>("session.file_download", {
         sid, path: joinRemote(fsPath(), name, fsSeparator()),
       });
-      if (res.dataBase64) {
-        downloadBytes(res.filename || name, base64ToBytes(res.dataBase64));
+      if (res.dataBase64 || !res.savedPath) {
+        downloadBytes(res.filename || name, res.dataBase64 ? base64ToBytes(res.dataBase64) : new Uint8Array());
         flash(`downloaded ${res.filename || name}`);
       } else {
         setToolOutput(res.output || "");
-        flash(res.savedPath
-          ? `saved on the msfrpcd host at ${res.savedPath}`
-          : "download finished on the msfrpcd host");
+        flash(`saved on the msfrpcd host at ${res.savedPath}`);
       }
     } catch (e) {
       flash(errorMessage(e) || "download failed");
@@ -285,20 +282,12 @@ export function InteractView() {
                 onClick={() => void loadDir(parentRemote(fsPath(), fsSeparator()))}>
                 <i aria-hidden="true" class="ph ph-arrow-up"></i>Up
               </button>
-              <Show when={localFiles()}>
-                <button class="abtn" disabled={!!toolBusy() || !fsLoaded()} onClick={() => uploadEl?.click()}>
-                  <i aria-hidden="true" class="ph ph-upload-simple"></i>Upload
-                </button>
-                <input ref={uploadEl} type="file" multiple hidden aria-label="Upload files to the remote directory"
-                  onChange={(e) => void uploadFiles(e.currentTarget.files)} />
-              </Show>
+              <button class="abtn" disabled={!!toolBusy() || !fsLoaded()} onClick={() => uploadEl?.click()}>
+                <i aria-hidden="true" class="ph ph-upload-simple"></i>Upload
+              </button>
+              <input ref={uploadEl} type="file" multiple hidden aria-label="Upload files to the remote directory"
+                onChange={(e) => void uploadFiles(e.currentTarget.files)} />
             </div>
-            <Show when={!localFiles()}>
-              <p class="fs-note">
-                msfrpcd is remote: downloads land on its disk and the path is reported here.
-                Browsing, screenshots-as-path, and payload downloads still work.
-              </p>
-            </Show>
             <Show when={fsLoaded()}>
               <div class="tools-table" role="list" aria-label={`Files in ${fsPath()}`}>
                 <For each={fsEntries()} fallback={

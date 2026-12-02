@@ -7,10 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net/netip"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -19,14 +15,22 @@ import (
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// Browser file transfers stage through a directory this process and msfrpcd
-// both see. msfrpcd has no RPC to read or write its own disk, so a remote
-// daemon cannot hand bytes back: those links keep the pure-RPC tools and
-// downloads report the path on the msfrpcd host instead.
+// Browser file transfers and inline screenshots stream bytes directly over the
+// Meterpreter session channel (`client.fs.file` / `client.ui.screenshot`) via
+// Meterpreter's `irb -e` dispatcher. That avoids writing target artifacts to
+// the msfrpcd host's disk and works identically against local, containerized,
+// SSH-tunneled, and remote msfrpcd daemons with no shared filesystem.
 
-// maxTransferBytes caps one staged file so a huge remote file cannot exhaust
-// memory on its way to a browser download.
+// maxTransferBytes caps one browser transfer so a huge remote file cannot
+// exhaust memory in msfrpcd or Hayduk.
 const maxTransferBytes = 64 << 20
+
+const downloadChunkBytes = 64 * 1024
+
+// uploadChunkBytes bounds raw bytes sent per Meterpreter RPC write call
+// (192 KiB raw = 256 KiB base64). Var so tests can exercise multi-chunk
+// uploads with small fixtures.
+var uploadChunkBytes = 192 * 1024
 
 // beginTool prepares one meterpreter tool call: toolsMu held and the monitor
 // unwatched so the tool read and the live stream never race as two readers on
@@ -69,107 +73,12 @@ func (e *Engine) beginTool(sid string) (*gomsf.MeterpreterSession, func(), *prot
 	return gomsf.NewMeterpreterSession(rpc, sid), done, nil
 }
 
-// msfHostIsLocal reports whether the msfrpcd host names this machine. Only
-// literal loopback addresses and localhost qualify: any other name could be
-// a remote box, and staging through a directory it cannot see would strand
-// files silently.
-func msfHostIsLocal(host string) bool {
-	if host == "" || strings.EqualFold(host, "localhost") {
-		return true
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap().IsLoopback()
-	}
-	return false
-}
-
-// prepareStagingDir creates the staging directory and verifies it is private
-// to this user. A predictable path in a world-writable parent can be claimed
-// by another local user, so a directory we do not own or that others can
-// write is refused rather than used.
-func prepareStagingDir(dir string) error {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	info, err := os.Lstat(dir)
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("%s is not a directory", dir)
-	}
-	if runtime.GOOS != "windows" {
-		if info.Mode().Perm()&0o077 != 0 {
-			return fmt.Errorf("%s is accessible to other users; chmod 700 it", dir)
-		}
-		if uid := os.Getuid(); uid >= 0 && info.Sys() != nil {
-			if owner := fileOwnerUID(info); owner >= 0 && owner != uid {
-				return fmt.Errorf("%s is owned by another user", dir)
-			}
-		}
-	}
-	return nil
-}
-
-// resolveStaging picks the staging directory for a connection. An explicit
-// --staging-dir asserts a shared filesystem (a bind mount into a containerized
-// msfrpcd, for example); otherwise a loopback daemon gets a private temp dir.
-func resolveStaging(explicit, host string) (dir string, auto bool, err error) {
-	if explicit != "" {
-		if err := prepareStagingDir(explicit); err != nil {
-			return "", false, err
-		}
-		return explicit, false, nil
-	}
-	if !msfHostIsLocal(host) {
-		return "", false, nil
-	}
-	dir, err = os.MkdirTemp("", "hayduk-staging-")
-	if err != nil {
-		return "", false, err
-	}
-	return dir, true, nil
-}
-
 func randomName() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return strconv.FormatInt(time.Now().UnixNano(), 16)
 	}
 	return hex.EncodeToString(b[:])
-}
-
-// stagingPath returns a fresh private file path inside the staging directory,
-// or "" when the link has no staging. Callers hold e.mu or read the snapshot.
-func (e *Engine) stagingPath() string {
-	e.mu.Lock()
-	dir := e.stagingDir
-	e.mu.Unlock()
-	if dir == "" {
-		return ""
-	}
-	return filepath.Join(dir, randomName())
-}
-
-// withinDir reports whether path lies strictly inside dir.
-func withinDir(dir, path string) bool {
-	if dir == "" || path == "" {
-		return false
-	}
-	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(path))
-	if err != nil {
-		return false
-	}
-	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
-}
-
-// withinStaging reports whether a path the daemon reported lies inside the
-// staging directory: only those files are read back into a browser reply.
-func (e *Engine) withinStaging(path string) bool {
-	e.mu.Lock()
-	dir := e.stagingDir
-	e.mu.Unlock()
-	return withinDir(dir, path)
 }
 
 func (e *Engine) sessionFsList(ctx context.Context, p protocol.SessionFsListParams) (json.RawMessage, *protocol.ErrorBody) {
@@ -322,39 +231,89 @@ func remoteBaseName(path string) string {
 	return path
 }
 
-// findStagedDownload locates the downloaded file inside stageDir, preferring
-// the path meterpreter printed when it stays inside stageDir.
-func findStagedDownload(stageDir, listing string) string {
-	if dst := transferDestPath(listing); withinDir(stageDir, dst) {
-		if info, err := os.Lstat(dst); err == nil && info.Mode().IsRegular() {
-			return dst
-		}
+// transferFrame holds per-call random markers that frame structured bytes
+// inside Meterpreter's console output stream so unrelated status lines or
+// prompts can never corrupt the payload.
+type transferFrame struct {
+	dataPrefix string
+	errPrefix  string
+	endMarker  string
+}
+
+func newTransferFrame() transferFrame {
+	tag := randomName()
+	return transferFrame{
+		dataPrefix: "HDK_D_" + tag + ":",
+		errPrefix:  "HDK_E_" + tag + ":",
+		endMarker:  "HDK_Z_" + tag,
 	}
-	entries, err := os.ReadDir(stageDir)
+}
+
+// runFramedIRB runs a single-line Ruby expression (no single quotes or line
+// breaks) inside Meterpreter's `irb -e` dispatcher and decodes the framed
+// base64 payload or error.
+func runFramedIRB(ctx context.Context, ms *gomsf.MeterpreterSession, frame transferFrame, expr string, timeout time.Duration) ([]byte, *protocol.ErrorBody) {
+	cmd := "irb -e '" + expr + "'"
+	out, err := ms.RunWithOutput(ctx, cmd, []string{
+		frame.endMarker,
+		"Unknown command: irb",
+		"[-] Error while running command irb",
+	}, timeout)
 	if err != nil {
-		return ""
+		return nil, mapErr(err)
 	}
-	for _, entry := range entries {
-		if entry.Type().IsRegular() {
-			return filepath.Join(stageDir, entry.Name())
+	return parseFramedTransfer(cleanOutput(out), frame)
+}
+
+func parseFramedTransfer(listing string, frame transferFrame) ([]byte, *protocol.ErrorBody) {
+	var (
+		data    []byte
+		errText string
+		sawEnd  bool
+	)
+	for _, raw := range strings.Split(listing, "\n") {
+		if _, after, ok := strings.Cut(raw, frame.errPrefix); ok {
+			b64 := strings.TrimSpace(after)
+			if decoded, err := base64.StdEncoding.DecodeString(b64); err == nil {
+				errText = strings.TrimSpace(string(decoded))
+			} else {
+				errText = b64
+			}
+			continue
+		}
+		if _, after, ok := strings.Cut(raw, frame.dataPrefix); ok {
+			chunk, err := base64.StdEncoding.DecodeString(strings.TrimSpace(after))
+			if err != nil {
+				return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: "corrupt transfer chunk from meterpreter"}
+			}
+			if len(data)+len(chunk) > maxTransferBytes {
+				return nil, badParam(fmt.Sprintf("file exceeds browser transfer cap (%d bytes)", maxTransferBytes))
+			}
+			data = append(data, chunk...)
+			continue
+		}
+		if strings.Contains(raw, frame.endMarker) {
+			sawEnd = true
 		}
 	}
-	return ""
+	if errText != "" {
+		return nil, badParam(errText)
+	}
+	if !sawEnd {
+		if strings.Contains(listing, "Unknown command: irb") {
+			return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: "meterpreter session does not support irb channel transfer"}
+		}
+		if hasErrorLine(listing) {
+			return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: errorLine(listing)}
+		}
+		return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: "incomplete transfer response from meterpreter"}
+	}
+	return data, nil
 }
 
 func (e *Engine) sessionFileDownload(ctx context.Context, p protocol.SessionFileRefParams) (json.RawMessage, *protocol.ErrorBody) {
 	if strings.TrimSpace(p.Path) == "" {
 		return nil, badParam("path is required")
-	}
-	// Meterpreter's file.download appends File.basename(src) whenever the
-	// destination basename differs from the source, so pass a fresh per-transfer
-	// directory instead of a flat file path.
-	stageDir := e.stagingPath()
-	if stageDir != "" {
-		if err := os.Mkdir(stageDir, 0o700); err != nil {
-			return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: err.Error()}
-		}
-		defer os.RemoveAll(stageDir)
 	}
 	ms, done, eb := e.beginTool(p.SID)
 	if eb != nil {
@@ -362,38 +321,18 @@ func (e *Engine) sessionFileDownload(ctx context.Context, p protocol.SessionFile
 	}
 	defer done()
 
-	cmd := "download " + consoleArg(p.Path)
-	if stageDir != "" {
-		cmd += " " + consoleArg(stageDir)
-	}
-	// Wait for the transfer's terminal status line, not "Downloaded" (which
-	// fires mid-transfer on multi-MB progress updates and never fires on empty
-	// files).
-	out, err := ms.RunWithOutput(ctx, cmd, []string{
-		"Completed", "Overwritten", "Skipped", "Downloaded  :",
-		"[-]", "No matching files", "Error downloading - giving up", "Error opening",
-	}, 120*time.Second)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	listing := cleanOutput(out)
-	if strings.Contains(listing, "[-]") || strings.Contains(listing, "No matching files") {
-		return nil, badParam(errorLine(listing))
-	}
-	if stageDir == "" {
-		return mustJSON(protocol.FileTransferPayload{
-			Filename:  remoteBaseName(p.Path),
-			SavedPath: transferDestPath(listing),
-			Output:    listing,
-		}), nil
-	}
-	landed := findStagedDownload(stageDir, listing)
-	if landed == "" {
-		return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: "the transfer did not land in the staging directory: " + firstLine(listing)}
-	}
-	data, rerr := readStagedFile(landed)
-	if rerr != nil {
-		return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: rerr.Error()}
+	frame := newTransferFrame()
+	pathB64 := base64.StdEncoding.EncodeToString([]byte(p.Path))
+	// All user input enters Ruby as strict base64, so no quotes, backslashes,
+	// or shell metacharacters ever touch Ruby source or Shellwords parsing.
+	expr := fmt.Sprintf(
+		`require "base64"; begin; p = Base64.strict_decode64("%s").force_encoding("UTF-8"); f = client.fs.file.new(p, "rb"); n = 0; begin; while (c = f.read(%d)); break if c.empty?; n += c.bytesize; raise "file exceeds browser transfer cap (%d bytes)" if n > %d; print_line("%s" + Base64.strict_encode64(c)); end; rescue EOFError; ensure; f.close if f; end; print_line("%s"); rescue ::Exception => e; print_line("%s" + Base64.strict_encode64(e.message.to_s)); print_line("%s"); end`,
+		pathB64, downloadChunkBytes, maxTransferBytes, maxTransferBytes,
+		frame.dataPrefix, frame.endMarker, frame.errPrefix, frame.endMarker,
+	)
+	data, eb := runFramedIRB(ctx, ms, frame, expr, 120*time.Second)
+	if eb != nil {
+		return nil, eb
 	}
 	return mustJSON(protocol.FileTransferPayload{
 		Filename:   remoteBaseName(p.Path),
@@ -402,41 +341,9 @@ func (e *Engine) sessionFileDownload(ctx context.Context, p protocol.SessionFile
 	}), nil
 }
 
-// transferDestPath reads the local side of the last "src -> dst" status line
-// that meterpreter prints for a download landing on the msfrpcd host.
-func transferDestPath(out string) string {
-	dest := ""
-	for _, line := range strings.Split(out, "\n") {
-		if !strings.Contains(line, "->") {
-			continue
-		}
-		if _, after, ok := strings.Cut(line, "->"); ok {
-			if trimmed := strings.TrimSpace(after); trimmed != "" {
-				dest = trimmed
-			}
-		}
-	}
-	return dest
-}
-
-func readStagedFile(path string) ([]byte, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("the transfer did not land in the staging directory: %w", err)
-	}
-	if info.Size() > maxTransferBytes {
-		return nil, fmt.Errorf("file is %d bytes; browser transfers are capped at %d", info.Size(), maxTransferBytes)
-	}
-	return os.ReadFile(path)
-}
-
 func (e *Engine) sessionFileUpload(ctx context.Context, p protocol.SessionFileUploadParams) (json.RawMessage, *protocol.ErrorBody) {
 	if strings.TrimSpace(p.Path) == "" {
 		return nil, badParam("path is required")
-	}
-	staged := e.stagingPath()
-	if staged == "" {
-		return nil, badParam("msfrpcd is remote: browser uploads need a shared filesystem (--staging-dir)")
 	}
 	data, err := base64.StdEncoding.DecodeString(p.DataBase64)
 	if err != nil {
@@ -448,73 +355,61 @@ func (e *Engine) sessionFileUpload(ctx context.Context, p protocol.SessionFileUp
 	if len(data) > maxTransferBytes {
 		return nil, badParam(fmt.Sprintf("upload is %d bytes; browser transfers are capped at %d", len(data), maxTransferBytes))
 	}
-	if err := os.WriteFile(staged, data, 0o600); err != nil {
-		return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: err.Error()}
-	}
-	defer os.Remove(staged)
 
 	ms, done, eb := e.beginTool(p.SID)
 	if eb != nil {
 		return nil, eb
 	}
 	defer done()
-	out, err := ms.RunWithOutput(ctx, "upload "+consoleArg(staged)+" "+consoleArg(p.Path),
-		[]string{"Completed", "Uploaded   :", "[-]"}, 120*time.Second)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	listing := cleanOutput(out)
-	if strings.Contains(listing, "[-]") {
-		return nil, badParam(errorLine(listing))
-	}
-	return mustJSON(protocol.SessionRunPayload{Output: listing}), nil
-}
 
-func (e *Engine) sessionScreenshot(ctx context.Context, p protocol.SessionFileRefParams) (json.RawMessage, *protocol.ErrorBody) {
-	staged := e.stagingPath()
-	if staged != "" {
-		defer os.Remove(staged + ".jpeg")
+	pathB64 := base64.StdEncoding.EncodeToString([]byte(p.Path))
+	chunkSize := uploadChunkBytes
+	if chunkSize <= 0 {
+		chunkSize = 192 * 1024
 	}
-	ms, done, eb := e.beginTool(p.SID)
-	if eb != nil {
-		return nil, eb
+	for offset := 0; offset < len(data); offset += chunkSize {
+		end := min(offset+chunkSize, len(data))
+		mode := "ab"
+		if offset == 0 {
+			mode = "wb"
+		}
+		frame := newTransferFrame()
+		chunkB64 := base64.StdEncoding.EncodeToString(data[offset:end])
+		expr := fmt.Sprintf(
+			`require "base64"; begin; p = Base64.strict_decode64("%s").force_encoding("UTF-8"); d = Base64.strict_decode64("%s"); f = client.fs.file.new(p, "%s"); begin; i = 0; while i < d.bytesize; w = f.write(d.byteslice(i, d.bytesize - i)); raise "short write to remote file" if w.nil? || w <= 0; i += w; end; ensure; f.close if f; end; print_line("%s"); rescue ::Exception => e; print_line("%s" + Base64.strict_encode64(e.message.to_s)); print_line("%s"); end`,
+			pathB64, chunkB64, mode, frame.endMarker, frame.errPrefix, frame.endMarker,
+		)
+		if _, eb := runFramedIRB(ctx, ms, frame, expr, 120*time.Second); eb != nil {
+			return nil, eb
+		}
 	}
-	defer done()
-
-	cmd := "screenshot"
-	if staged != "" {
-		cmd += " -p " + consoleArg(staged+".jpeg")
-	}
-	out, err := ms.RunWithOutput(ctx, cmd, []string{"Screenshot saved to", "[-]"}, 60*time.Second)
-	if err != nil {
-		return nil, mapErr(err)
-	}
-	listing := cleanOutput(out)
-	if strings.Contains(listing, "[-]") {
-		return nil, badParam(errorLine(listing))
-	}
-	saved := screenshotSavedPath(listing)
-	if staged == "" || saved == "" || !e.withinStaging(saved) {
-		return mustJSON(protocol.FileTransferPayload{SavedPath: saved, Output: listing}), nil
-	}
-	defer os.Remove(saved)
-	data, rerr := readStagedFile(saved)
-	if rerr != nil {
-		return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: rerr.Error()}
-	}
-	return mustJSON(protocol.FileTransferPayload{
-		Filename:   filepath.Base(saved),
-		DataBase64: base64.StdEncoding.EncodeToString(data),
-		Size:       len(data),
-		Output:     listing,
+	return mustJSON(protocol.SessionRunPayload{
+		Output: fmt.Sprintf("[*] Uploaded %d bytes -> %s", len(data), p.Path),
 	}), nil
 }
 
-func screenshotSavedPath(out string) string {
-	for _, line := range strings.Split(out, "\n") {
-		if _, after, ok := strings.Cut(line, "Screenshot saved to:"); ok {
-			return strings.TrimSpace(after)
-		}
+func (e *Engine) sessionScreenshot(ctx context.Context, p protocol.SessionFileRefParams) (json.RawMessage, *protocol.ErrorBody) {
+	ms, done, eb := e.beginTool(p.SID)
+	if eb != nil {
+		return nil, eb
 	}
-	return ""
+	defer done()
+
+	frame := newTransferFrame()
+	expr := fmt.Sprintf(
+		`require "base64"; begin; d = client.ui.screenshot(50); raise "No screenshot data was returned." if d.nil? || d.empty?; raise "screenshot exceeds browser transfer cap (%d bytes)" if d.bytesize > %d; print_line("%s" + Base64.strict_encode64(d)); print_line("%s"); rescue ::Exception => e; print_line("%s" + Base64.strict_encode64(e.message.to_s)); print_line("%s"); end`,
+		maxTransferBytes, maxTransferBytes, frame.dataPrefix, frame.endMarker, frame.errPrefix, frame.endMarker,
+	)
+	data, eb := runFramedIRB(ctx, ms, frame, expr, 60*time.Second)
+	if eb != nil {
+		return nil, eb
+	}
+	if len(data) == 0 {
+		return nil, badParam("No screenshot data was returned.")
+	}
+	return mustJSON(protocol.FileTransferPayload{
+		Filename:   fmt.Sprintf("screenshot-%s.jpeg", randomName()[:8]),
+		DataBase64: base64.StdEncoding.EncodeToString(data),
+		Size:       len(data),
+	}), nil
 }

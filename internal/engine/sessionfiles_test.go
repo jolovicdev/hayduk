@@ -1,11 +1,11 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"os"
-	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -61,50 +61,6 @@ Mode              Size  Type  Last modified              Name
 	_, _, errText = parseFsListing("[-] The system cannot find the path specified.\n")
 	if !strings.Contains(errText, "cannot find the path") {
 		t.Fatalf("error listing: %q", errText)
-	}
-}
-
-func TestResolveStagingModes(t *testing.T) {
-	for _, host := range []string{"", "127.0.0.1", "::1", "localhost", "LOCALHOST"} {
-		if !msfHostIsLocal(host) {
-			t.Errorf("host %q should be local", host)
-		}
-	}
-	for _, host := range []string{"10.0.0.9", "msf.example.com", "192.168.1.10"} {
-		if msfHostIsLocal(host) {
-			t.Errorf("host %q should be remote", host)
-		}
-	}
-
-	dir, auto, err := resolveStaging("", "127.0.0.1")
-	if err != nil || !auto || dir == "" {
-		t.Fatalf("auto staging: %q %v %v", dir, auto, err)
-	}
-	defer os.RemoveAll(dir)
-	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
-		t.Fatalf("staging dir perms: %v %v", info, err)
-	}
-
-	dir, auto, err = resolveStaging("", "10.0.0.9")
-	if err != nil || auto || dir != "" {
-		t.Fatalf("remote staging: %q %v %v", dir, auto, err)
-	}
-
-	explicit := t.TempDir()
-	if err := os.Chmod(explicit, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	dir, auto, err = resolveStaging(explicit, "10.0.0.9")
-	if err != nil || auto || dir != explicit {
-		t.Fatalf("explicit staging: %q %v %v", dir, auto, err)
-	}
-
-	shared := filepath.Join(t.TempDir(), "world")
-	if err := os.MkdirAll(shared, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := resolveStaging(shared, ""); err == nil {
-		t.Fatal("world-writable staging dir accepted")
 	}
 }
 
@@ -174,7 +130,7 @@ func TestSessionFsListReturnsRows(t *testing.T) {
 
 // transferFake answers RunWithOutput commands: onWrite returns one or more
 // output chunks delivered across successive reads so tests can exercise
-// multi-chunk progress lines before the terminal completion marker.
+// multi-chunk streaming before the terminal marker.
 func transferFake(fake *fakeRPC, sid string, onWrite func(cmd string) []string) *[]string {
 	var mu sync.Mutex
 	var cmds []string
@@ -205,107 +161,165 @@ func transferFake(fake *fakeRPC, sid string, onWrite func(cmd string) []string) 
 	return &cmds
 }
 
-func TestSessionFileDownloadStagesBytes(t *testing.T) {
+var (
+	irbDataTagRe  = regexp.MustCompile(`HDK_D_([0-9a-f]+):`)
+	irbErrTagRe   = regexp.MustCompile(`HDK_E_([0-9a-f]+):`)
+	irbEndTagRe   = regexp.MustCompile(`HDK_Z_([0-9a-f]+)`)
+	irbPathRe     = regexp.MustCompile(`p = Base64\.strict_decode64\("([A-Za-z0-9+/=]+)"\)`)
+	irbDataRe     = regexp.MustCompile(`d = Base64\.strict_decode64\("([A-Za-z0-9+/=]+)"\)`)
+	irbFileModeRe = regexp.MustCompile(`client\.fs\.file\.new\(p, "([a-z]+)"\)`)
+)
+
+// extractIRBExpr verifies that cmd is a valid single-line single-quoted
+// `irb -e '...'` invocation with no embedded single quotes or line breaks.
+func extractIRBExpr(t *testing.T, cmd string) string {
+	t.Helper()
+	if !strings.HasPrefix(cmd, "irb -e '") || !strings.HasSuffix(cmd, "'") {
+		t.Fatalf("expected irb -e '...' command, got %q", cmd)
+	}
+	expr := cmd[len("irb -e '") : len(cmd)-1]
+	if strings.ContainsAny(expr, "'\r\n") {
+		t.Fatalf("irb expression must not contain single quotes or line breaks: %q", expr)
+	}
+	return expr
+}
+
+func remoteEngine(t *testing.T, fake *fakeRPC) *Engine {
+	t.Helper()
+	e := New(Config{
+		RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
+		OutputInterval: time.Hour, RefreshInterval: time.Hour, RouteInterval: time.Hour,
+	})
+	t.Cleanup(e.Shutdown)
+	if err := e.Connect(context.Background(), protocol.ConnectParams{Host: "10.9.9.9"}); err != nil {
+		t.Fatalf("connect: %+v", err)
+	}
+	return e
+}
+
+func TestSessionFileDownloadStreamsBytesOverRemoteLink(t *testing.T) {
 	fake := stdFake()
-	content := []byte("remote file bytes\x00\xff")
-	var stageDir string
-	cmds := transferFake(fake, "4", func(cmd string) []string {
-		fields := strings.Fields(cmd)
-		if len(fields) != 3 || fields[0] != "download" {
-			return []string{"[-] unexpected command\n"}
+	content := []byte("remote file bytes\x00\xff across chunks")
+	var gotPath string
+	transferFake(fake, "4", func(cmd string) []string {
+		expr := extractIRBExpr(t, cmd)
+		mPath := irbPathRe.FindStringSubmatch(expr)
+		mData := irbDataTagRe.FindStringSubmatch(expr)
+		mEnd := irbEndTagRe.FindStringSubmatch(expr)
+		if mPath == nil || mData == nil || mEnd == nil {
+			t.Fatalf("unexpected download expr: %s", expr)
 		}
-		stageDir = fields[2]
-		// Mirror Metasploit's file.download: when dest is a directory whose
-		// basename differs from src, MSF writes <dest>/<basename(src)> and
-		// emits progress lines before the terminal Completed line.
-		info, err := os.Stat(stageDir)
-		if err != nil || !info.IsDir() {
-			return []string{"[-] destination is not a directory\n"}
+		decodedPath, err := base64.StdEncoding.DecodeString(mPath[1])
+		if err != nil {
+			t.Fatalf("bad path base64: %v", err)
 		}
-		landed := filepath.Join(stageDir, filepath.Base(fields[1]))
-		if err := os.WriteFile(landed, content, 0o600); err != nil {
-			return []string{"[-] " + err.Error() + "\n"}
-		}
+		gotPath = string(decodedPath)
+		tag := mData[1]
+		part1 := base64.StdEncoding.EncodeToString(content[:12])
+		part2 := base64.StdEncoding.EncodeToString(content[12:])
 		return []string{
-			"[*] Downloading: " + fields[1] + " -> " + landed + "\n" +
-				"[*] Downloaded 10.00 B of 19.00 B (52.63%): " + fields[1] + " -> " + landed + "\n",
-			"[*] Completed  : " + fields[1] + " -> " + landed + "\n",
+			"meterpreter > [*] You are executing expressions in core\n" +
+				"HDK_D_" + tag + ":" + part1 + "\n",
+			"HDK_D_" + tag + ":" + part2 + "\nHDK_Z_" + tag + "\n",
 		}
 	})
-	e := toolsEngine(t, fake)
+
+	// Connect to a remote msfrpcd host without any staging directory.
+	e := remoteEngine(t, fake)
 	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
+	wantPath := `C:\Users\O'Brien\my "doc".bin`
 	raw, eb := e.Exec(context.Background(), "", protocol.MethodSessionFileDownload, json.RawMessage(
-		`{"sid":"4","path":"/remote/dir/f.bin"}`))
+		`{"sid":"4","path":`+string(mustJSON(wantPath))+`}`))
 	if eb != nil {
 		t.Fatalf("file_download: %+v", eb)
+	}
+	if gotPath != wantPath {
+		t.Fatalf("decoded remote path = %q, want %q", gotPath, wantPath)
 	}
 	var payload protocol.FileTransferPayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(payload.DataBase64)
-	if err != nil || string(decoded) != string(content) {
-		t.Fatalf("round-trip: %q (%v)", decoded, err)
+	if err != nil || !bytes.Equal(decoded, content) {
+		t.Fatalf("round-trip mismatch: got %q (%v), want %q", decoded, err, content)
 	}
-	if payload.Filename != "f.bin" || payload.Size != len(content) || payload.SavedPath != "" {
+	if payload.Filename != `my "doc".bin` || payload.Size != len(content) || payload.SavedPath != "" {
 		t.Fatalf("payload %+v", payload)
-	}
-	if len(*cmds) != 1 || !strings.HasPrefix((*cmds)[0], "download /remote/dir/f.bin ") {
-		t.Fatalf("commands %v", *cmds)
-	}
-	if _, err := os.Stat(stageDir); !os.IsNotExist(err) {
-		t.Fatalf("staging dir not cleaned up: %v", err)
 	}
 }
 
-func TestSessionFileDownloadRemoteReportsPath(t *testing.T) {
+func TestSessionFileDownloadEmptyFile(t *testing.T) {
 	fake := stdFake()
 	transferFake(fake, "4", func(cmd string) []string {
-		return []string{"[*] Downloading: /remote/f.txt -> /msf/loot/f.txt\n[*] Completed  : /remote/f.txt -> /msf/loot/f.txt\n"}
+		expr := extractIRBExpr(t, cmd)
+		tag := irbEndTagRe.FindStringSubmatch(expr)[1]
+		return []string{"HDK_Z_" + tag + "\n"}
 	})
-	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
-		OutputInterval: time.Hour, RefreshInterval: time.Hour, RouteInterval: time.Hour})
-	t.Cleanup(e.Shutdown)
-	if err := e.Connect(context.Background(), protocol.ConnectParams{Host: "10.9.9.9"}); err != nil {
-		t.Fatalf("connect: %+v", err)
-	}
-	if e.State().Connection.FileStaging != "remote" {
-		t.Fatalf("fileStaging %q", e.State().Connection.FileStaging)
-	}
+	e := remoteEngine(t, fake)
 	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
 	raw, eb := e.Exec(context.Background(), "", protocol.MethodSessionFileDownload, json.RawMessage(
-		`{"sid":"4","path":"/remote/f.txt"}`))
+		`{"sid":"4","path":"/tmp/empty.txt"}`))
 	if eb != nil {
-		t.Fatalf("remote download: %+v", eb)
+		t.Fatalf("empty file download: %+v", eb)
 	}
 	var payload protocol.FileTransferPayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload.DataBase64 != "" || payload.SavedPath != "/msf/loot/f.txt" {
-		t.Fatalf("remote download must report the host path, not bytes: %+v", payload)
+	if payload.Filename != "empty.txt" || payload.Size != 0 || payload.DataBase64 != "" {
+		t.Fatalf("empty payload %+v", payload)
 	}
 }
 
-func TestSessionFileUploadStagesAndPushes(t *testing.T) {
+func TestSessionFileDownloadRemoteError(t *testing.T) {
 	fake := stdFake()
-	content := []byte("upload me\x00")
-	var stagedPath string
-	var seen []byte
-	cmds := transferFake(fake, "4", func(cmd string) []string {
-		fields := strings.Fields(cmd)
-		if len(fields) != 3 || fields[0] != "upload" {
-			return []string{"[-] unexpected command\n"}
-		}
-		stagedPath = fields[1]
-		seen, _ = os.ReadFile(stagedPath)
-		return []string{
-			"[*] Uploading  : " + stagedPath + " -> " + fields[2] + "\n" +
-				"[*] Uploaded 5.00 B of 10.00 B (50.0%): " + stagedPath + " -> " + fields[2] + "\n",
-			"[*] Completed  : " + stagedPath + " -> " + fields[2] + "\n",
-		}
+	transferFake(fake, "4", func(cmd string) []string {
+		expr := extractIRBExpr(t, cmd)
+		tag := irbErrTagRe.FindStringSubmatch(expr)[1]
+		msg := base64.StdEncoding.EncodeToString([]byte("stdapi_fs_file_open: Operation failed: 2"))
+		return []string{"HDK_E_" + tag + ":" + msg + "\nHDK_Z_" + tag + "\n"}
 	})
-	e := toolsEngine(t, fake)
+	e := remoteEngine(t, fake)
+	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
+	_, eb := e.Exec(context.Background(), "", protocol.MethodSessionFileDownload, json.RawMessage(
+		`{"sid":"4","path":"/missing"}`))
+	if eb == nil || !strings.Contains(eb.Message, "Operation failed: 2") {
+		t.Fatalf("expected target file error, got %+v", eb)
+	}
+}
+
+func TestSessionFileUploadStreamsChunkedBytesOverRemoteLink(t *testing.T) {
+	origChunk := uploadChunkBytes
+	uploadChunkBytes = 5
+	t.Cleanup(func() { uploadChunkBytes = origChunk })
+
+	fake := stdFake()
+	content := []byte("upload\x00bytes\xff1234")
+	var (
+		gotPath     string
+		modes       []string
+		reassembled []byte
+	)
+	transferFake(fake, "4", func(cmd string) []string {
+		expr := extractIRBExpr(t, cmd)
+		mPath := irbPathRe.FindStringSubmatch(expr)
+		mData := irbDataRe.FindStringSubmatch(expr)
+		mMode := irbFileModeRe.FindStringSubmatch(expr)
+		mEnd := irbEndTagRe.FindStringSubmatch(expr)
+		if mPath == nil || mData == nil || mMode == nil || mEnd == nil {
+			t.Fatalf("unexpected upload expr: %s", expr)
+		}
+		p, _ := base64.StdEncoding.DecodeString(mPath[1])
+		d, _ := base64.StdEncoding.DecodeString(mData[1])
+		gotPath = string(p)
+		modes = append(modes, mMode[1])
+		reassembled = append(reassembled, d...)
+		return []string{"HDK_Z_" + mEnd[1] + "\n"}
+	})
+
+	// Connect to a remote msfrpcd host without any staging directory.
+	e := remoteEngine(t, fake)
 	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
 	raw, eb := e.Exec(context.Background(), "", protocol.MethodSessionFileUpload, json.RawMessage(
 		`{"sid":"4","path":"/remote/dir/file.bin","dataBase64":"`+base64.StdEncoding.EncodeToString(content)+`"}`))
@@ -316,52 +330,53 @@ func TestSessionFileUploadStagesAndPushes(t *testing.T) {
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if string(seen) != string(content) {
-		t.Fatalf("staged content %q", seen)
+	if gotPath != "/remote/dir/file.bin" {
+		t.Fatalf("path = %q", gotPath)
 	}
-	if !strings.Contains(payload.Output, "Completed") {
-		t.Fatalf("upload returned before Completed: %q", payload.Output)
+	if !bytes.Equal(reassembled, content) {
+		t.Fatalf("reassembled = %q, want %q", reassembled, content)
 	}
-	if len(*cmds) != 1 || !strings.HasSuffix((*cmds)[0], " /remote/dir/file.bin") {
-		t.Fatalf("commands %v", *cmds)
+	// First chunk truncates/creates ("wb"), subsequent chunks append ("ab").
+	if len(modes) != 4 || modes[0] != "wb" || modes[1] != "ab" || modes[2] != "ab" || modes[3] != "ab" {
+		t.Fatalf("upload modes = %v, want [wb ab ab ab]", modes)
 	}
-	if _, err := os.Stat(stagedPath); !os.IsNotExist(err) {
-		t.Fatalf("staged file not cleaned up: %v", err)
+	if !strings.Contains(payload.Output, "Uploaded") {
+		t.Fatalf("unexpected upload output: %q", payload.Output)
 	}
 }
 
-func TestSessionFileUploadRemoteRefused(t *testing.T) {
+func TestSessionFileUploadValidation(t *testing.T) {
 	fake := stdFake()
 	meterpreterFake(fake, "4", func(cmd string) string { return "" })
-	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
-		OutputInterval: time.Hour, RefreshInterval: time.Hour, RouteInterval: time.Hour})
-	t.Cleanup(e.Shutdown)
-	if err := e.Connect(context.Background(), protocol.ConnectParams{Host: "10.9.9.9"}); err != nil {
-		t.Fatalf("connect: %+v", err)
-	}
+	e := remoteEngine(t, fake)
 	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
-	_, eb := e.Exec(context.Background(), "", protocol.MethodSessionFileUpload, json.RawMessage(
-		`{"sid":"4","path":"/remote/dir","dataBase64":"aGk="}`))
-	if eb == nil || !strings.Contains(eb.Message, "--staging-dir") {
-		t.Fatalf("remote upload must explain the shared-filesystem requirement: %+v", eb)
+
+	for _, body := range []string{
+		`{"sid":"4","path":"","dataBase64":"aGk="}`,
+		`{"sid":"4","path":"/tmp/x","dataBase64":"not-base64!!!"}`,
+		`{"sid":"4","path":"/tmp/x","dataBase64":""}`,
+	} {
+		if _, eb := e.Exec(context.Background(), "", protocol.MethodSessionFileUpload, json.RawMessage(body)); eb == nil {
+			t.Errorf("accepted invalid upload %s", body)
+		}
 	}
 }
 
-func TestSessionScreenshotStagesImage(t *testing.T) {
+func TestSessionScreenshotStreamsInlineOverRemoteLink(t *testing.T) {
 	fake := stdFake()
 	jpeg := []byte("\xff\xd8\xff\xe0fake-jpeg-bytes")
-	var savedPath string
 	transferFake(fake, "4", func(cmd string) []string {
-		if !strings.HasPrefix(cmd, "screenshot -p ") {
-			return []string{"[-] unexpected command\n"}
+		expr := extractIRBExpr(t, cmd)
+		if !strings.Contains(expr, "client.ui.screenshot(50)") {
+			t.Fatalf("unexpected screenshot expr: %s", expr)
 		}
-		savedPath = strings.TrimPrefix(cmd, "screenshot -p ")
-		if err := os.WriteFile(savedPath, jpeg, 0o600); err != nil {
-			return []string{"[-] " + err.Error() + "\n"}
+		tag := irbDataTagRe.FindStringSubmatch(expr)[1]
+		return []string{
+			"HDK_D_" + tag + ":" + base64.StdEncoding.EncodeToString(jpeg) + "\n",
+			"HDK_Z_" + tag + "\n",
 		}
-		return []string{"Screenshot saved to: " + savedPath + "\n"}
 	})
-	e := toolsEngine(t, fake)
+	e := remoteEngine(t, fake)
 	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
 	raw, eb := e.Exec(context.Background(), "", protocol.MethodSessionScreenshot, json.RawMessage(`{"sid":"4"}`))
 	if eb != nil {
@@ -372,11 +387,44 @@ func TestSessionScreenshotStagesImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(payload.DataBase64)
-	if err != nil || string(decoded) != string(jpeg) {
+	if err != nil || !bytes.Equal(decoded, jpeg) {
 		t.Fatalf("image round-trip: %q (%v)", decoded, err)
 	}
-	if _, err := os.Stat(savedPath); !os.IsNotExist(err) {
-		t.Fatalf("staged screenshot not cleaned up: %v", err)
+	if !strings.HasSuffix(payload.Filename, ".jpeg") || payload.Size != len(jpeg) || payload.SavedPath != "" {
+		t.Fatalf("payload %+v", payload)
+	}
+}
+
+func TestSessionScreenshotErrorSurfacesCleanly(t *testing.T) {
+	fake := stdFake()
+	transferFake(fake, "4", func(cmd string) []string {
+		expr := extractIRBExpr(t, cmd)
+		tag := irbErrTagRe.FindStringSubmatch(expr)[1]
+		msg := base64.StdEncoding.EncodeToString([]byte("No screenshot data was returned."))
+		return []string{"HDK_E_" + tag + ":" + msg + "\nHDK_Z_" + tag + "\n"}
+	})
+	e := remoteEngine(t, fake)
+	waitFor(t, func() bool { return e.State().Sessions["4"] != nil })
+	_, eb := e.Exec(context.Background(), "", protocol.MethodSessionScreenshot, json.RawMessage(`{"sid":"4"}`))
+	if eb == nil || !strings.Contains(eb.Message, "No screenshot data") {
+		t.Fatalf("expected screenshot error, got %+v", eb)
+	}
+}
+
+func TestParseFramedTransferErrors(t *testing.T) {
+	frame := transferFrame{
+		dataPrefix: "HDK_D_abc:",
+		errPrefix:  "HDK_E_abc:",
+		endMarker:  "HDK_Z_abc",
+	}
+	if _, eb := parseFramedTransfer("[-] Unknown command: irb.\n", frame); eb == nil || !strings.Contains(eb.Message, "irb") {
+		t.Fatalf("unknown irb: %+v", eb)
+	}
+	if _, eb := parseFramedTransfer("HDK_D_abc:!!!invalid!!!\nHDK_Z_abc\n", frame); eb == nil {
+		t.Fatal("accepted corrupt base64 chunk")
+	}
+	if _, eb := parseFramedTransfer("partial output without end marker\n", frame); eb == nil {
+		t.Fatal("accepted truncated response without end marker")
 	}
 }
 

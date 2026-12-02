@@ -209,13 +209,6 @@ export interface ConnectionState {
   username: string;
   msfVersion: string;
   workspace: string;
-  /**
-   * FileStaging is "local" when this process shares a filesystem with
-   * msfrpcd and browser file transfers can be staged through it, "remote"
-   * otherwise. Remote links keep pure-RPC tools; downloads then report the
-   * path on the msfrpcd host instead of returning bytes.
-   */
-  fileStaging?: string;
   error?: string;
 }
 export interface HostState {
@@ -611,18 +604,18 @@ export const MethodPayloadGenerate = "payload.generate";
  */
 export const MethodSessionFsList = "session.fs_list";
 /**
- * MethodSessionFileDownload returns the file's bytes when msfrpcd shares
- * this filesystem, and the msfrpcd-side path otherwise.
+ * MethodSessionFileDownload streams a remote file's bytes back to the
+ * browser directly over the Meterpreter session channel.
  */
 export const MethodSessionFileDownload = "session.file_download";
 /**
- * MethodSessionFileUpload stages browser bytes on the shared filesystem
- * and pushes them through the session. Requires local file staging.
+ * MethodSessionFileUpload writes browser bytes directly to a remote file
+ * over the Meterpreter session channel.
  */
 export const MethodSessionFileUpload = "session.file_upload";
 /**
- * MethodSessionScreenshot captures the remote screen; bytes ride back
- * only with local file staging.
+ * MethodSessionScreenshot captures the remote screen and returns inline
+ * JPEG bytes over the Meterpreter session channel.
  */
 export const MethodSessionScreenshot = "session.screenshot";
 /**
@@ -842,9 +835,8 @@ export interface SessionFileRefParams {
   path: string;
 }
 /**
- * FileTransferPayload carries a captured file back to the browser. DataBase64
- * is set only when the bytes could be staged locally; otherwise SavedPath
- * names where the file landed on the msfrpcd host.
+ * FileTransferPayload carries a downloaded file or screenshot back to the
+ * browser directly over the Meterpreter session channel.
  */
 export interface FileTransferPayload {
   filename: string;

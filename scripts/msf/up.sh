@@ -10,10 +10,6 @@ if [ "${1:-}" = "--with-vulnbox" ]; then
   profile="--profile vulnbox"
 fi
 
-# hayduk stages browser file transfers here; the msf container bind-mounts
-# the same path. Create it owned by the current user before docker does.
-mkdir -p -m 700 "${HAYDUK_STAGING:-/tmp/hayduk-staging}"
-
 # shellcheck disable=SC2086
 docker compose $profile up -d
 echo "waiting for msfrpcd..."
