@@ -4,7 +4,7 @@ import { FilterSelect } from "../components/FilterSelect";
 import { ws } from "../ws/singleton";
 import { campaignState, credsByHostMemo } from "../stores/store";
 import type { ServiceState } from "../protocol/types";
-import { loginOptions, looksLikeNtlmHash, rankCreds } from "./login";
+import { collectTargetCreds, loginOptions, looksLikeNtlmHash, selectLoginPayload } from "./login";
 import { formatRhosts } from "../components/graph/selection";
 import { errorMessage } from "../errors";
 
@@ -17,11 +17,12 @@ export function LoginDialog(props: {
   onClose: () => void;
 }) {
   const targets = () => (props.hosts && props.hosts.length > 0 ? props.hosts : [props.host]);
+  const targetSet = createMemo(() => new Set(targets()));
   const rhosts = () => formatRhosts(targets());
   const services = createMemo(() =>
-    campaignState().services.filter((s): s is ServiceState => !!s && s.host === props.host));
+    campaignState().services.filter((s): s is ServiceState => !!s && targetSet().has(s.host)));
   const modules = createMemo(() => loginOptions(services()));
-  const creds = createMemo(() => rankCreds(credsByHostMemo().get(props.host) ?? []));
+  const creds = createMemo(() => collectTargetCreds(targets(), credsByHostMemo(), campaignState().creds));
 
   const [mod, setMod] = createSignal("");
   const chosenMod = () => modules().find(m => m.module === mod()) ?? modules()[0];
@@ -39,7 +40,7 @@ export function LoginDialog(props: {
   const [error, setError] = createSignal("");
   const [busy, setBusy] = createSignal(false);
 
-  const chosenPayload = () => payload() || chosenMod()?.payloads?.[0] || "";
+  const chosenPayload = () => selectLoginPayload(payload(), chosenMod()?.payloads);
   const pth = () => looksLikeNtlmHash(pass()) && !!chosenMod()?.domainKey;
   const sessionReady = () => !isSession() || (lhost().trim() !== "" && Number(lport()) > 0 && !!chosenPayload());
 
@@ -83,7 +84,7 @@ export function LoginDialog(props: {
       onClose={props.onClose} width="500px">
       <Show when={modules().length > 0} fallback={
         <p class="merror">
-          No SMB, SSH, or WinRM service known on this host. Scan it first, or pick a login module from the tree.
+          No SMB, SSH, or WinRM service known on {targets().length === 1 ? "this host" : "these hosts"}. Scan first, or pick a login module from the tree.
         </p>
       }>
         <Show when={targets().length > 1}>
@@ -91,7 +92,7 @@ export function LoginDialog(props: {
         </Show>
         <label class="field" style="margin-top:4px">
           <b>Module</b>
-          <select value={chosenMod()?.module ?? ""} onChange={(e) => setMod(e.currentTarget.value)}>
+          <select value={chosenMod()?.module ?? ""} onChange={(e) => { setMod(e.currentTarget.value); setPayload(""); }}>
             <For each={modules()}>{(m) => (
               <option value={m.module}>{m.label}{m.port ? ` · port ${m.port}` : ""}</option>
             )}</For>

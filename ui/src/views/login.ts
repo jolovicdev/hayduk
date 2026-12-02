@@ -99,3 +99,39 @@ export function looksLikeNtlmHash(value: string): boolean {
   const v = value.trim();
   return /^[0-9a-fA-F]{32}$/.test(v) || /^[0-9a-fA-F]{32}:[0-9a-fA-F]{32}$/.test(v);
 }
+
+// selectLoginPayload keeps a chosen payload only when it belongs to the active
+// module's compatible list, falling back to the module's default otherwise so
+// switching between SMB and SSH never carries over an incompatible payload.
+export function selectLoginPayload(chosen: string, payloads?: readonly string[]): string {
+  if (!payloads || payloads.length === 0) return "";
+  if (chosen && payloads.includes(chosen)) return chosen;
+  return payloads[0] ?? "";
+}
+
+// collectTargetCreds gathers and deduplicates recovered credentials across all
+// selected target hosts, falling back to workspace credentials when none are
+// recorded on the selected hosts (lateral movement reuses creds from host A on
+// host B).
+export function collectTargetCreds(
+  targets: readonly string[],
+  credsByHost: ReadonlyMap<string, readonly { user?: string; pass?: string }[]>,
+  allCreds: readonly ({ user?: string; pass?: string } | null | undefined)[] = [],
+): { user?: string; pass?: string }[] {
+  const seen = new Set<string>();
+  const out: { user?: string; pass?: string }[] = [];
+  const add = (c: { user?: string; pass?: string } | null | undefined) => {
+    if (!c) return;
+    const key = `${c.user ?? ""}\0${c.pass ?? ""}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(c);
+  };
+  for (const host of targets) {
+    for (const c of credsByHost.get(host) ?? []) add(c);
+  }
+  if (out.length === 0) {
+    for (const c of allCreds) add(c);
+  }
+  return rankCreds(out);
+}

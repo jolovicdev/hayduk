@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { LOGIN_MODULES, loginOptions, looksLikeNtlmHash, rankCreds } from "./login";
+import { collectTargetCreds, LOGIN_MODULES, loginOptions, looksLikeNtlmHash, rankCreds, selectLoginPayload } from "./login";
 import { serviceOpen } from "./serviceState";
 
 describe("loginOptions", () => {
@@ -121,5 +121,33 @@ describe("serviceOpen", () => {
     expect(serviceOpen({ state: "open" })).toBe(true);
     expect(serviceOpen({ state: "closed" })).toBe(false);
     expect(serviceOpen({ state: "filtered" })).toBe(false);
+  });
+});
+
+describe("selectLoginPayload", () => {
+  it("falls back to the active module default when switching platforms", () => {
+    const sshPayloads = ["linux/x64/meterpreter/reverse_tcp", "linux/x64/shell/reverse_tcp"];
+    expect(selectLoginPayload("windows/x64/meterpreter/reverse_tcp", sshPayloads))
+      .toBe("linux/x64/meterpreter/reverse_tcp");
+    expect(selectLoginPayload("linux/x64/shell/reverse_tcp", sshPayloads))
+      .toBe("linux/x64/shell/reverse_tcp");
+    expect(selectLoginPayload("anything", undefined)).toBe("");
+  });
+});
+
+describe("collectTargetCreds", () => {
+  it("gathers and deduplicates creds across all selected hosts", () => {
+    const byHost = new Map([
+      ["10.0.0.1", [{ user: "root" }]],
+      ["10.0.0.2", [{ user: "admin", pass: "secret" }, { user: "root" }]],
+    ]);
+    const out = collectTargetCreds(["10.0.0.1", "10.0.0.2"], byHost);
+    expect(out).toEqual([{ user: "admin", pass: "secret" }, { user: "root" }]);
+  });
+
+  it("falls back to workspace creds for lateral movement when selected hosts have none", () => {
+    const byHost = new Map([["10.0.0.9", [{ user: "ops", pass: "pw" }]]]);
+    const out = collectTargetCreds(["10.0.0.1", "10.0.0.2"], byHost, [{ user: "ops", pass: "pw" }]);
+    expect(out).toEqual([{ user: "ops", pass: "pw" }]);
   });
 });
