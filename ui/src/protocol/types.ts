@@ -599,6 +599,40 @@ export const MethodSessionRun = "session.run";
  */
 export const MethodPayloadGenerate = "payload.generate";
 /**
+ * MethodSessionFsList lists a remote directory through the session's
+ * meterpreter channel and returns structured rows.
+ */
+export const MethodSessionFsList = "session.fs_list";
+/**
+ * MethodSessionFileDownload streams a remote file's bytes back to the
+ * browser directly over the Meterpreter session channel.
+ */
+export const MethodSessionFileDownload = "session.file_download";
+/**
+ * MethodSessionFileUpload writes browser bytes directly to a remote file
+ * over the Meterpreter session channel.
+ */
+export const MethodSessionFileUpload = "session.file_upload";
+/**
+ * MethodSessionScreenshot captures the remote screen and returns inline
+ * JPEG bytes over the Meterpreter session channel.
+ */
+export const MethodSessionScreenshot = "session.screenshot";
+/**
+ * MethodSessionPost runs a post module through the session channel so
+ * its output streams into the interact transcript.
+ */
+export const MethodSessionPost = "session.post";
+/**
+ * MethodSessionPostModules lists post modules compatible with a session.
+ */
+export const MethodSessionPostModules = "session.post_modules";
+/**
+ * MethodWebDelivery starts exploit/multi/script/web_delivery and returns
+ * the one-liner the module prints for the chosen target.
+ */
+export const MethodWebDelivery = "web.delivery";
+/**
  * Command methods.
  */
 export const MethodHostAdd = "db.host_add";
@@ -778,6 +812,75 @@ export interface SessionRunParams {
 export interface SessionRunPayload {
   output: string;
 }
+export interface SessionFsListParams {
+  sid: string;
+  path?: string;
+}
+/**
+ * FsEntry is one row of a remote directory listing. Kind is "dir" or "file".
+ */
+export interface FsEntry {
+  name: string;
+  size: number /* int64 */;
+  kind: string;
+  modified?: string;
+}
+export interface FsListPayload {
+  path: string;
+  separator: string;
+  entries: FsEntry[];
+}
+export interface SessionFileRefParams {
+  sid: string;
+  path: string;
+}
+/**
+ * FileTransferPayload carries a downloaded file or screenshot back to the
+ * browser directly over the Meterpreter session channel.
+ */
+export interface FileTransferPayload {
+  filename: string;
+  dataBase64?: string;
+  size?: number /* int */;
+  savedPath?: string;
+  output?: string;
+}
+export interface SessionFileUploadParams {
+  sid: string;
+  path: string;
+  dataBase64: string;
+}
+export interface SessionPostParams {
+  sid: string;
+  module: string;
+  options?: { [key: string]: any};
+}
+export interface SessionPostPayload {
+  command: string;
+}
+export interface SessionPostModulesPayload {
+  modules: string[];
+}
+export interface WebDeliveryParams {
+  payload: string;
+  target: string;
+  lhost: string;
+  lport: number /* int */;
+  srvPort?: number /* int */;
+  /**
+   * SrvHost is the address the delivery server binds and prints in the
+   * one-liner; it defaults to Lhost. Containerized daemons need the two
+   * apart: the callback may ride a forwarded port while the web server
+   * must bind an address the target can actually dial.
+   */
+  srvHost?: string;
+}
+export interface WebDeliveryPayload {
+  jobId: number /* int */;
+  url: string;
+  command: string;
+  target: string;
+}
 export interface SessionDetachParams {
   sid?: string;
 }
@@ -785,9 +888,14 @@ export interface PayloadGenerateParams {
   payload: string;
   options: { [key: string]: any};
   format: string;
+  encoder?: string;
+  iterations?: number /* int */;
 }
 export interface PayloadGeneratePayload {
   filename: string;
+  dataBase64?: string;
+  size?: number /* int */;
+  text?: string;
   content?: string;
   savedPath?: string;
 }

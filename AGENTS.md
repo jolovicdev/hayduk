@@ -65,12 +65,13 @@ Hayduk is a client for `msfrpcd`; it does not bundle Metasploit Framework.
 
 - **Auth handshake:** `GET /?token=<token>` sets cookie `hayduk-<hash>` and returns `302 -> /`. Pass that cookie when connecting to `ws(s)://<host>/ws`.
 - **WebSocket protocol:** JSON envelopes defined in `internal/protocol/protocol.go` (generated to `ui/src/protocol/types.ts`). Server sends `hello`, then `snapshot` (in `--team` shared-token mode, send `operator.join` first; bound operator tokens snapshot immediately). Send commands as `{"type":"command","id":1,"method":"connect","params":{...}}`.
+- **Remote file transfers & screenshots:** `session.file_download`, `session.file_upload`, and `session.screenshot` stream bytes directly over Meterpreter channels; no shared filesystem is required for local, Docker, SSH-tunneled, or remote `msfrpcd`.
 
 ## Repository map
 
 - `cmd/hayduk/` — CLI entrypoint, bind validation, `0600` file and env operator token loader (`operators.go`).
 - `internal/protocol/` — WebSocket wire contract (`protocol.go`), source of truth for `ui/src/protocol/types.ts`.
-- `internal/engine/` — Campaign state, `go-msf/v2` RPC client, per-operator consoles, operations, pivoting, and report generation.
+- `internal/engine/` — Campaign state, `go-msf/v2` RPC client, per-operator consoles, operations, pivoting, report generation, and direct Meterpreter-channel file/screenshot transfers (`sessionfiles.go`).
 - `internal/server/` — HTTP/HTTPS server, cookie/token auth, CSP/security headers, WebSocket fan-out, and embedded UI (`internal/server/dist/`).
 - `internal/store/` — Disk persistence (`events.jsonl`, rank cache, listeners, saved profiles without passwords).
 - `ui/` — SolidJS + TypeScript + Vite frontend (`ui/src/`), Vitest unit tests, and Phosphor/IBM Plex assets.
@@ -109,5 +110,6 @@ make integration
 - **Protocol drift is a CI failure:** edit `internal/protocol/protocol.go`, then run `tygo@v0.2.21 generate` instead of hand-editing `ui/src/protocol/types.ts`.
 - **Embedded UI drift is a CI failure:** after editing `ui/`, run `make ui` so `internal/server/dist` matches `ui/dist` byte-for-byte.
 - **Single-reader ownership on `msfrpcd`:** only `internal/engine` reads watched console/session streams. Any one-shot Meterpreter command or utility console must serialize under `toolsMu` (use `beginTool` / `lockedUtilityConsole`).
+- **No disk staging for transfers:** keep browser uploads, downloads, and screenshots streaming over Meterpreter channels (`sessionfiles.go`) rather than writing target files on the `msfrpcd` host.
 - **Keep secrets out of argv, logs, and errors:** never accept tokens via CLI flags, never echo tokens in error messages or startup logs, and never persist `msfrpcd` passwords in saved profiles.
 - **Public repo hygiene:** never commit real credentials, tokens, engagement loot/hosts, or local machine paths. Follow `SECURITY.md` for threat-model expectations.
