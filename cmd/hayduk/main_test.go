@@ -1,6 +1,12 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
 
 // Team mode must catch every bind that can only serve this machine, including
 // loopback by hostname: "localhost" is not a literal IP.
@@ -51,27 +57,141 @@ func TestWildcardHost(t *testing.T) {
 	}
 }
 
-func TestParseOperatorTokens(t *testing.T) {
-	if m, err := parseOperatorTokens(nil, false); err != nil || m != nil {
-		t.Fatalf("empty specs: got (%v, %v), want (nil, nil)", m, err)
+func writeOpFile(t *testing.T, content string, perm os.FileMode) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "operators.conf")
+	if err := os.WriteFile(path, []byte(content), perm); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := parseOperatorTokens([]string{"alice=0123456789abcdef"}, false); err == nil {
-		t.Fatal("accepted --operator without --team")
+	if err := os.Chmod(path, perm); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := parseOperatorTokens([]string{"alice=short"}, true); err == nil {
-		t.Fatal("accepted token shorter than 16 chars")
+	return path
+}
+
+func TestLoadOperatorTokensEmpty(t *testing.T) {
+	m, names, err := loadOperatorTokens("", nil, false)
+	if err != nil || m != nil || names != nil {
+		t.Fatalf("empty: got (%v, %v, %v), want (nil, nil, nil)", m, names, err)
 	}
-	if _, err := parseOperatorTokens([]string{"alice=0123456789abcdef", "alice=fedcba9876543210"}, true); err == nil {
-		t.Fatal("accepted duplicate operator name")
+}
+
+func TestLoadOperatorTokensFromFile(t *testing.T) {
+	content := "# team operators\n\nalice = 0123456789abcdef==\nbob=fedcba9876543210\n"
+	path := writeOpFile(t, content, 0o600)
+
+	if _, _, err := loadOperatorTokens(path, nil, false); err == nil {
+		t.Fatal("accepted operators file without --team")
 	}
-	if _, err := parseOperatorTokens([]string{"alice=0123456789abcdef", "bob=0123456789abcdef"}, true); err == nil {
-		t.Fatal("accepted duplicate token")
-	}
-	got, err := parseOperatorTokens([]string{"alice=0123456789abcdef", "bob=fedcba9876543210"}, true)
+
+	got, names, err := loadOperatorTokens(path, nil, true)
 	if err != nil {
-		t.Fatalf("valid specs failed: %v", err)
+		t.Fatalf("valid 0600 file failed: %v", err)
 	}
-	if got["0123456789abcdef"] != "alice" || got["fedcba9876543210"] != "bob" {
+	if got["0123456789abcdef=="] != "alice" || got["fedcba9876543210"] != "bob" {
 		t.Fatalf("unexpected mapping: %+v", got)
+	}
+	if len(names) != 2 || names[0] != "alice" || names[1] != "bob" {
+		t.Fatalf("unexpected names: %+v", names)
+	}
+
+	// Read-only owner-only (0400) must also be accepted.
+	ro := writeOpFile(t, "alice=0123456789abcdef\n", 0o400)
+	if _, _, err := loadOperatorTokens(ro, nil, true); err != nil {
+		t.Fatalf("valid 0400 file failed: %v", err)
+	}
+}
+
+func TestLoadOperatorTokensRejectsLoosePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not enforced on Windows")
+	}
+	for _, perm := range []os.FileMode{0o640, 0o644, 0o604, 0o666} {
+		path := writeOpFile(t, "alice=0123456789abcdef\n", perm)
+		if _, _, err := loadOperatorTokens(path, nil, true); err == nil {
+			t.Errorf("accepted operators file with mode %04o", perm)
+		}
+	}
+	if _, _, err := loadOperatorTokens(t.TempDir(), nil, true); err == nil {
+		t.Fatal("accepted directory as operators file")
+	}
+	empty := writeOpFile(t, "# only comments\n\n", 0o600)
+	if _, _, err := loadOperatorTokens(empty, nil, true); err == nil {
+		t.Fatal("accepted empty operators file")
+	}
+}
+
+func TestLoadOperatorTokensFromEnv(t *testing.T) {
+	file := writeOpFile(t, "milo=1111111111111111\n", 0o600)
+	env := []string{
+		"HAYDUK_OPERATORS_FILE=" + file,
+		"HAYDUK_OPERATORS=ana=2222222222222222,zoe=3333333333333333",
+		"HAYDUK_OPERATOR_carol=4444444444444444",
+		"HAYDUK_OPERATOR_bob=5555555555555555",
+	}
+
+	if _, _, err := loadOperatorTokens("", env, false); err == nil {
+		t.Fatal("accepted env operators without --team")
+	}
+
+	got, names, err := loadOperatorTokens("", env, true)
+	if err != nil {
+		t.Fatalf("valid env failed: %v", err)
+	}
+	want := map[string]string{
+		"1111111111111111": "milo",
+		"2222222222222222": "ana",
+		"3333333333333333": "zoe",
+		"4444444444444444": "carol",
+		"5555555555555555": "bob",
+	}
+	for tok, name := range want {
+		if got[tok] != name {
+			t.Fatalf("token %q -> %q, want %q", tok, got[tok], name)
+		}
+	}
+	// File order first, then HAYDUK_OPERATORS order, then sorted HAYDUK_OPERATOR_*
+	wantNames := []string{"milo", "ana", "zoe", "bob", "carol"}
+	if strings.Join(names, ",") != strings.Join(wantNames, ",") {
+		t.Fatalf("names = %v, want %v", names, wantNames)
+	}
+
+	// Multiline HAYDUK_OPERATORS with comments works too.
+	multiEnv := []string{"HAYDUK_OPERATORS=# ops\nalice=aaaaaaaaaaaaaaaa\nbob=bbbbbbbbbbbbbbbb\n"}
+	got, _, err = loadOperatorTokens("", multiEnv, true)
+	if err != nil || got["aaaaaaaaaaaaaaaa"] != "alice" || got["bbbbbbbbbbbbbbbb"] != "bob" {
+		t.Fatalf("multiline env: got=%v err=%v", got, err)
+	}
+
+	// Explicit --operators-file overrides HAYDUK_OPERATORS_FILE.
+	override := writeOpFile(t, "override=6666666666666666\n", 0o600)
+	got, _, err = loadOperatorTokens(override, []string{"HAYDUK_OPERATORS_FILE=" + file}, true)
+	if err != nil || got["6666666666666666"] != "override" || got["1111111111111111"] != "" {
+		t.Fatalf("flag override failed: got=%v err=%v", got, err)
+	}
+}
+
+func TestLoadOperatorTokensValidationAndNoSecretLeak(t *testing.T) {
+	secret := "supersecretvalue123456"
+	cases := []struct {
+		name string
+		env  []string
+	}{
+		{"short token", []string{"HAYDUK_OPERATOR_alice=short"}},
+		{"whitespace in token", []string{"HAYDUK_OPERATOR_alice=01234567 89abcdef"}},
+		{"duplicate name", []string{"HAYDUK_OPERATORS=alice=0123456789abcdef,alice=fedcba9876543210"}},
+		{"duplicate token", []string{"HAYDUK_OPERATORS=alice=" + secret + ",bob=" + secret}},
+		{"missing equals", []string{"HAYDUK_OPERATORS=" + secret}},
+		{"long name", []string{"HAYDUK_OPERATOR_" + strings.Repeat("a", 33) + "=" + secret}},
+	}
+	for _, tc := range cases {
+		_, _, err := loadOperatorTokens("", tc.env, true)
+		if err == nil {
+			t.Errorf("%s: expected error", tc.name)
+			continue
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Errorf("%s: error message leaked secret token: %v", tc.name, err)
+		}
 	}
 }
