@@ -264,7 +264,10 @@ func (e *Engine) loadModuleMeta(ctx context.Context, rpc gomsf.RPCCaller, modTyp
 		return nil, mapErr(flight.infoErr)
 	}
 	if flight.infoRaw == nil {
-		return nil, mapErr(flight.optsErr)
+		if flight.optsErr != nil {
+			return nil, mapErr(flight.optsErr)
+		}
+		return nil, &protocol.ErrorBody{Code: protocol.CodeUnexpected, Message: "module info unavailable"}
 	}
 	return flight.infoRaw, nil
 }
@@ -290,11 +293,11 @@ func (e *Engine) moduleCheck(ctx context.Context, rpc gomsf.RPCCaller, operator,
 	if p.Type != string(gomsf.ExploitModuleType) && p.Type != string(gomsf.AuxiliaryModuleType) {
 		return nil, badParam("check is only supported for exploit and auxiliary modules")
 	}
-	if strings.ContainsAny(p.Name, " \t\r\n") {
+	if strings.ContainsAny(p.Name, " \t\r\n'\"\\") {
 		return nil, badParam("invalid module name")
 	}
 	normalizeNumericOptions(p.Options)
-	lines := []string{"use " + p.Type + "/" + p.Name}
+	lines := []string{"use " + consoleArg(p.Type+"/"+p.Name)}
 	keys := make([]string, 0, len(p.Options))
 	for k := range p.Options {
 		keys = append(keys, k)

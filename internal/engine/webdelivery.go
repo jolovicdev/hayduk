@@ -38,7 +38,7 @@ func (e *Engine) webDelivery(ctx context.Context, rpc gomsf.RPCCaller, operator,
 	if !ok {
 		return nil, badParam("target must be python, php, psh, regsvr32, linux, or osx")
 	}
-	if p.Payload == "" || strings.ContainsAny(p.Payload, " \t\r\n") {
+	if p.Payload == "" || strings.ContainsAny(p.Payload, " \t\r\n'\"\\") {
 		return nil, badParam("invalid payload name")
 	}
 	lhost := strings.TrimSpace(p.Lhost)
@@ -65,7 +65,7 @@ func (e *Engine) webDelivery(ctx context.Context, rpc gomsf.RPCCaller, operator,
 	uriPath := randomName()
 	lines := []string{
 		"use exploit/multi/script/web_delivery",
-		"set PAYLOAD " + p.Payload,
+		"set PAYLOAD " + consoleArg(p.Payload),
 		"set LHOST " + consoleArg(lhost),
 		fmt.Sprintf("set LPORT %d", p.Lport),
 		// SRVHOST names the address the printed one-liner points at; left at
