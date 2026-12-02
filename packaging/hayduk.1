@@ -1,0 +1,123 @@
+.TH HAYDUK 1 "December 2026" "hayduk 1.0.0" "User Commands"
+.SH NAME
+hayduk \- web GUI for Metasploit Framework (msfrpcd)
+.SH SYNOPSIS
+.B hayduk
+[\fIOPTIONS\fR]
+.SH DESCRIPTION
+.B hayduk
+is a single-binary web interface for Metasploit Framework's RPC daemon
+(\fBmsfrpcd\fR).
+It starts a local or team-accessible HTTP/HTTPS server serving an embedded
+web console, prints a one-time authentication link, and connects to a local
+or remote \fBmsfrpcd\fR instance.
+.PP
+Hayduk is an authorized penetration testing tool.
+Only use it against systems for which you have explicit authorization.
+.SH OPTIONS
+.TP
+.BI \-\-listen " host:port"
+Address and port to bind the web server (default: \fB127.0.0.1:0\fR).
+With \fB\-\-team\fR, an explicit non-loopback, non-wildcard interface address
+is required.
+.TP
+.B \-\-team
+Enable multi-operator shared campaign mode on a trusted network.
+Refuses loopback (\fB127.0.0.1\fR, \fB::1\fR, \fBlocalhost\fR) and
+wildcard (\fB0.0.0.0\fR, \fB::\fR) binds.
+Should be paired with \fB\-\-tls\-cert\fR and \fB\-\-tls\-key\fR.
+.TP
+.BI \-\-operators\-file " path"
+Path to a \fB0600\fR file containing \fIname=token\fR lines (one per line;
+\fB#\fR comments allowed; tokens must be at least 16 characters with unique
+names and tokens) binding per-operator identities in \fB\-\-team\fR mode.
+.TP
+.BI \-\-tls\-cert " path"
+Path to a PEM-encoded TLS certificate file to serve the UI over HTTPS.
+Must be specified together with \fB\-\-tls\-key\fR.
+.TP
+.BI \-\-tls\-key " path"
+Path to a PEM-encoded TLS private key file.
+Must be specified together with \fB\-\-tls\-cert\fR.
+.TP
+.BI \-\-data\-dir " path"
+Directory for the campaign audit log and saved state
+(default: \fI~/.config/hayduk\fR).
+Saved connection profiles never store \fBmsfrpcd\fR passwords.
+.TP
+.B \-\-no\-persist
+Disable writing the campaign audit log and saved state to disk.
+.TP
+.B \-\-no\-browser
+Do not automatically open the generated one-time URL in a web browser.
+.TP
+.B \-\-dev
+Proxy UI requests to a Vite development server instead of serving the
+embedded bundle.
+.TP
+.BI \-\-dev\-upstream " url"
+Upstream Vite development server URL used with \fB\-\-dev\fR
+(default: \fBhttp://127.0.0.1:5173\fR).
+.TP
+.B \-\-version
+Print the Hayduk version and exit.
+.SH ENVIRONMENT
+In \fB\-\-team\fR mode, bound operator tokens may also be supplied via
+environment variables instead of \fB\-\-operators\-file\fR:
+.TP
+.B HAYDUK_OPERATORS_FILE
+Path to a \fB0600\fR operators file (equivalent to \fB\-\-operators\-file\fR).
+.TP
+.B HAYDUK_OPERATORS
+Comma- or newline-separated \fIname=token\fR entries.
+.TP
+.BI HAYDUK_OPERATOR_ <name>
+Individual operator token binding for \fI<name>\fR.
+.SH FILES
+.TP
+.I ~/.config/hayduk/
+Default per-user state directory containing the append-only campaign audit
+log (\fIevents.jsonl\fR), module rank cache, saved connection profiles
+(excluding passwords), and listener state.
+.SH EXAMPLES
+Start a local loopback \fBmsfrpcd\fR instance and launch Hayduk:
+.PP
+.RS
+.nf
+msfrpcd \-P '<strong\-password>' \-S \-f \-a 127.0.0.1 \-p 55553
+hayduk
+.fi
+.RE
+.PP
+For a remote or non-loopback \fBmsfrpcd\fR listener, omit \fB\-S\fR so RPC
+uses TLS and enable \fBUse SSL\fR in Hayduk's connection dialog:
+.PP
+.RS
+.nf
+msfrpcd \-P '<strong\-password>' \-f \-a 192.0.2.10 \-p 55553
+.fi
+.RE
+.PP
+Start a TLS-enabled multi-operator team server with bound operator tokens:
+.PP
+.RS
+.nf
+install \-m 600 /dev/null operators.conf
+printf 'milo=%s\en' "$(openssl rand \-hex 16)" > operators.conf
+hayduk \-\-team \-\-listen 192.0.2.10:8787 \\
+  \-\-tls\-cert server.crt \-\-tls\-key server.key \\
+  \-\-operators\-file operators.conf
+.fi
+.RE
+.SH SECURITY
+Visiting the printed \fI/?token=...\fR URL exchanges the token for an
+\fBHttpOnly\fR session cookie and redirects to \fI/\fR.
+Never pass operator secrets via command-line arguments; use a \fB0600\fR
+file or environment variables.
+File transfers and screenshots stream directly over Meterpreter channels
+without staging files on the \fBmsfrpcd\fR host.
+.SH SEE ALSO
+.BR msfconsole (1),
+.BR msfrpcd (1)
+.SH AUTHOR
+Dušan Jolović <https://github.com/jolovicdev/hayduk>

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Hayduk
+GenericName=Metasploit Web GUI
+Comment=Web-based attack management console for Metasploit Framework (msfrpcd)
+Exec=hayduk
+Icon=hayduk
+Terminal=true
+Categories=Network;Security;X-Kali-Exploitation;
+Keywords=metasploit;msfrpcd;pentest;exploitation;console;
