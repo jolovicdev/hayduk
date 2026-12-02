@@ -8,37 +8,47 @@ model so operators can decide where the tool may run.
 
 ### The link between browser and hayduk
 
-Every hayduk instance is served behind a single bearer token: the one-time
-URL printed at startup (`http://host:port/?token=...`). Anyone who obtains
-that link gains full control of the connected msfrpcd session: launching
+Every hayduk instance is authenticated by bearer tokens exchanged for an
+`HttpOnly`, `SameSite=Lax` cookie via `/?token=...` (and immediately redirected
+to `/` so the token does not linger in the address bar). Anyone who obtains a
+valid token gains full control of the connected `msfrpcd` session: launching
 exploits, reading credentials and loot, and driving sessions.
 
-- The token is transmitted and stored in a plain HTTP cookie; there is no
-  TLS. Anyone who can read the network path between browser and hayduk
-  can capture it.
-- The URL (with token) appears in shell history and process listings of
-  the machine that launched hayduk.
+- Without `--tls-cert` and `--tls-key`, traffic runs over plain HTTP/WS and the
+  cookie is not marked `Secure`. Enable TLS whenever Hayduk listens on a
+  non-loopback address.
+- All responses set `Content-Security-Policy`, `X-Content-Type-Options: nosniff`,
+  `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and
+  `Permissions-Policy`.
 
 ### Team mode
 
-Team mode (`--team`) exists for several operators on one shared campaign,
-and it inherits the same single-token design:
+Team mode (`--team`) shares one `msfrpcd` campaign across several operators:
 
-- The whole team shares one bearer link. There is no per-operator
-  authentication and no revocation of individual operators.
-- Operator labels are unauthenticated: any connected browser may claim
-  any name. Attribution in the event log is an aid to collaboration,
-  not an identity system.
-- All traffic is plain HTTP, including session output and credentials
-  shown in the UI.
+- By default, operators share the ephemeral bearer link printed at startup and
+  choose their own display label; labels are unauthenticated in shared-token
+  mode.
+- For bound per-operator identities, load tokens from a `0600` file
+  (`--operators-file` or `HAYDUK_OPERATORS_FILE`) or environment variables
+  (`HAYDUK_OPERATORS`, `HAYDUK_OPERATOR_<name>`). Operator tokens are never
+  accepted as CLI flags so they cannot leak into shell history or `ps aux`
+  output, and loaded operator tokens are not echoed back to stdout.
+- Use `--tls-cert` and `--tls-key` whenever `--team` runs over a network.
 
-Run team mode only on networks you trust, treat the token link exactly
-like a password, and prefer single-operator mode on a loopback bind
-whenever a shared campaign is not required.
+Run team mode only on networks you trust, treat bearer tokens like passwords,
+and prefer single-operator mode on a loopback bind whenever a shared campaign
+is not required.
+
+### The link between hayduk and `msfrpcd`
+
+- Never run `msfrpcd` with `-S` (SSL disabled) on a non-loopback address;
+  enable TLS on `msfrpcd` and check **Use SSL** in Hayduk's connect dialog.
+- Browser file transfers and inline screenshots stream directly over
+  Meterpreter channels without staging files on the `msfrpcd` host's disk.
 
 ### The lab in scripts/msf
 
-The disposable docker lab binds msfrpcd to 127.0.0.1 only, with a
+The disposable docker lab binds `msfrpcd` to `127.0.0.1` only, with a
 documented throwaway password. The vulnbox and sshbox containers publish
 no ports and are reachable only inside the lab network. Never point the
 lab's credentials or containers at production systems.
