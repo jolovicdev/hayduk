@@ -14,13 +14,16 @@ fi
 docker compose $profile up -d
 echo "waiting for msfrpcd..."
 for i in $(seq 1 90); do
-  if docker compose logs msf 2>&1 | grep -qiE "MSGRPC ready|MSFRPC ready"; then
+  # the daemon's "ready" line sits in buffered stdout; probe the port instead
+  if docker compose exec -T msf ruby -rsocket -e 'TCPSocket.new("127.0.0.1", 55553).close' >/dev/null 2>&1; then
     echo "msfrpcd ready on 127.0.0.1:55553"
     if [ -n "$profile" ]; then
       for box in hayduk-vulnbox hayduk-sshbox; do
         ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$box" 2>/dev/null || true)
         [ -n "$ip" ] && echo "$box up at $ip"
       done
+      msfip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' msf-msf-1 2>/dev/null || true)
+      [ -n "$msfip" ] && echo "msf container at $msfip (callback host for target-container sessions)"
     fi
     exit 0
   fi
