@@ -32,6 +32,7 @@ Description: Web GUI for Metasploit Framework (msfrpcd)
  .
  Features include an interactive topology graph, host and service inventory,
  multi-operator shared campaigns with bound per-operator tokens, live
- consoles and Meterpreter session shells, listener and pivot route
- management, credential and loot tracking, and offline HTML campaign report
- export.
+ consoles and Meterpreter session shells, remote file transfers and
+ screenshots streamed directly over Meterpreter channels, listener and
+ pivot route management, credential tracking, and HTML/Markdown campaign
+ report export.
