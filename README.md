@@ -12,6 +12,8 @@ Hayduk is a client for `msfrpcd` and does not bundle Metasploit Framework.
 
 **[Website (hayduk.dev)](https://hayduk.dev)** · **[Download latest release](https://github.com/jolovicdev/hayduk/releases/latest)** · [Quickstart](#quickstart) · [Docker lab](#try-the-docker-lab) · [Team mode](#team-mode) · [FAQ](#faq)
 
+> Using an AI coding agent to set up, run, or work on Hayduk? Point it at [AGENTS.md](AGENTS.md).
+
 ![Hayduk open-source Metasploit GUI showing network topology, OS icons, module tree, host inspector, and live console](docs/screenshot.png)
 
 *Illustrative campaign data.*
@@ -31,6 +33,8 @@ msfrpcd -P 'yourpassword' -S -f -a 127.0.0.1 -p 55553
 ```
 
 Replace `yourpassword` with your own password and keep this terminal open. `-a 127.0.0.1` restricts RPC to localhost; `-S` disables SSL for this local link.
+
+> **Warning:** Remove `-S` whenever `msfrpcd` listens on a non-loopback address (and check **Use SSL** in Hayduk) so RPC traffic and credentials stay encrypted over TLS.
 
 ### 2. Download and run Hayduk
 
@@ -85,7 +89,7 @@ Hayduk follows the graphical Metasploit workflow established by [Armitage](https
 |---|---|---|
 | **Runtime** | Single Go binary + browser UI | Java desktop application (requires JVM) |
 | **Connection** | Talks directly to `msfrpcd` via [go-msf](https://github.com/jolovicdev/go-msf) | Java teamserver wrapper around `msfrpcd` |
-| **Team mode** | Built-in `--team` with private consoles, shared transcripts, optional TLS (`--tls-cert`), and bound tokens (`--operator`) | Dedicated `teamserver` script over SSL |
+| **Team mode** | Built-in `--team` with private consoles, shared transcripts, optional TLS (`--tls-cert`), and bound tokens (`--operators-file` / env) | Dedicated `teamserver` script over SSL |
 | **Reporting** | Self-contained offline HTML report (printable to PDF) | Text / activity logs |
 | **License** | MIT | BSD |
 
@@ -126,14 +130,21 @@ Run Hayduk with `--team` on an explicit non-loopback interface address your team
 ./hayduk --team --listen 192.168.1.10:8787
 ```
 
-For HTTPS and verified per-operator identities, pass a PEM certificate/key pair and repeatable `--operator name=token` flags (each token must be unique and at least 16 characters):
+For HTTPS and verified per-operator identities, pass a PEM certificate/key pair and load operator tokens from a `0600` file (each token must be unique and at least 16 characters; tokens are never passed as CLI flags so they stay out of shell history and `ps aux`):
 
 ```bash
+install -m 600 /dev/null operators.conf
+cat <<'EOF' > operators.conf
+milo=<16+ char secret>
+ana=<16+ char secret>
+EOF
+
 ./hayduk --team --listen 192.168.1.10:8787 \
   --tls-cert server.crt --tls-key server.key \
-  --operator milo=<16+ char secret> \
-  --operator ana=<16+ char secret>
+  --operators-file operators.conf
 ```
+
+You can also load operator tokens from environment variables: `HAYDUK_OPERATORS_FILE=/path/to/operators.conf`, `HAYDUK_OPERATORS="milo=<secret>,ana=<secret>"` (comma- or newline-separated), or individual `HAYDUK_OPERATOR_<name>=<secret>` variables.
 
 How shared campaigns behave:
 
@@ -150,7 +161,7 @@ See [SECURITY.md](SECURITY.md) for the full trust model and HTTP security header
 |---|---|---|
 | `--listen` | `127.0.0.1:0` | `host:port` to bind (explicit non-loopback address required with `--team`) |
 | `--team` | `false` | Enable multi-operator shared campaign mode |
-| `--operator` | *(none)* | Repeatable `name=token` binding an operator identity (team mode) |
+| `--operators-file` | *(none)* | Path to a `0600` file with `name=token` lines binding operator identities in team mode (also `HAYDUK_OPERATORS_FILE`, `HAYDUK_OPERATORS`, or `HAYDUK_OPERATOR_<name>`) |
 | `--tls-cert` / `--tls-key` | *(none)* | Serve UI and WebSocket over HTTPS/WSS with `Secure` cookies |
 | `--data-dir` | OS config dir | Directory for `events.jsonl`, rank cache, listener registry, and saved profiles |
 | `--no-persist` | `false` | Run in memory without writing state to disk |
@@ -177,7 +188,7 @@ Yes. Hayduk covers the same visual Metasploit workflow (host map, module browser
 No. Hayduk is a frontend client for `msfrpcd`. Point it at your local Metasploit install, a remote Metasploit host, or the included Docker lab.
 
 ### Can Hayduk connect to `msfrpcd` on another machine?
-Yes. Enter the reachable IP or hostname of the Metasploit host in the connect dialog and match its RPC port, credentials, and SSL setting.
+Yes. Enter the reachable IP or hostname of the Metasploit host in the connect dialog and match its RPC port, credentials, and SSL setting (remove `-S` whenever `msfrpcd` listens on a non-loopback address).
 
 ### Do I need Go, Node.js, or Java to run Hayduk?
 No. Release binaries are self-contained and embed the frontend. Go and Node.js are only needed to build from source.
