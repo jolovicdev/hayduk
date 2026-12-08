@@ -1,0 +1,104 @@
+#!/bin/sh
+set -eu
+
+BIN="${HAYDUK_BIN:-hayduk}"
+TMPDIR="$(mktemp -d)"
+PID=""
+
+cleanup() {
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        kill "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    rm -rf "$TMPDIR"
+}
+trap cleanup EXIT INT TERM
+
+echo "[1/6] Checking --version"
+VER_OUT="$("$BIN" --version)"
+case "$VER_OUT" in
+    "hayduk "*) echo "  ok: $VER_OUT" ;;
+    *) echo "FAIL: unexpected --version output: $VER_OUT" >&2; exit 1 ;;
+esac
+
+echo "[2/6] Checking --team refuses missing --listen"
+if "$BIN" --team --no-persist --no-browser >/dev/null 2>&1; then
+    echo "FAIL: --team without --listen should have failed" >&2
+    exit 1
+fi
+
+echo "[3/6] Checking --team refuses loopback and wildcard binds"
+if "$BIN" --team --listen 127.0.0.1:8787 --no-persist --no-browser >/dev/null 2>&1; then
+    echo "FAIL: --team with loopback bind should have failed" >&2
+    exit 1
+fi
+if "$BIN" --team --listen 0.0.0.0:8787 --no-persist --no-browser >/dev/null 2>&1; then
+    echo "FAIL: --team with wildcard bind should have failed" >&2
+    exit 1
+fi
+
+echo "[4/6] Checking --operators-file refuses group/world-readable permissions"
+BAD_OPS="$TMPDIR/operators-world.conf"
+printf 'alice=0123456789abcdef\n' > "$BAD_OPS"
+chmod 0644 "$BAD_OPS"
+if "$BIN" --team --listen 192.0.2.10:8787 --operators-file "$BAD_OPS" --no-persist --no-browser >/dev/null 2>&1; then
+    echo "FAIL: world-readable --operators-file should have been rejected" >&2
+    exit 1
+fi
+
+echo "[5/6] Starting server on loopback and verifying auth handshake"
+LOG="$TMPDIR/server.log"
+"$BIN" --no-browser --no-persist --listen 127.0.0.1:0 >"$LOG" 2>&1 &
+PID=$!
+
+TOKEN_URL=""
+i=0
+while [ "$i" -lt 50 ]; do
+    TOKEN_URL="$(grep -m1 -E '^http://127\.0\.0\.1:[0-9]+/\?token=' "$LOG" || true)"
+    if [ -n "$TOKEN_URL" ]; then
+        break
+    fi
+    sleep 0.1
+    i=$((i + 1))
+done
+
+if [ -z "$TOKEN_URL" ]; then
+    echo "FAIL: hayduk did not print startup token URL" >&2
+    cat "$LOG" >&2
+    exit 1
+fi
+
+BASE_URL="${TOKEN_URL%%/\?token=*}"
+
+UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' "$BASE_URL/")"
+if [ "$UNAUTH_CODE" != "403" ]; then
+    echo "FAIL: expected 403 for unauthenticated GET /, got $UNAUTH_CODE" >&2
+    exit 1
+fi
+
+COOKIE_JAR="$TMPDIR/cookies.txt"
+HEADERS="$TMPDIR/headers.txt"
+AUTH_CODE="$(curl -s -D "$HEADERS" -c "$COOKIE_JAR" -o /dev/null -w '%{http_code}' "$TOKEN_URL")"
+if [ "$AUTH_CODE" != "302" ]; then
+    echo "FAIL: expected 302 for token exchange, got $AUTH_CODE" >&2
+    exit 1
+fi
+if ! grep -qi '^Set-Cookie:.*HttpOnly' "$HEADERS"; then
+    echo "FAIL: token exchange did not set HttpOnly cookie" >&2
+    cat "$HEADERS" >&2
+    exit 1
+fi
+
+echo "[6/6] Verifying authenticated UI response"
+BODY="$TMPDIR/index.html"
+UI_CODE="$(curl -s -b "$COOKIE_JAR" -o "$BODY" -w '%{http_code}' "$BASE_URL/")"
+if [ "$UI_CODE" != "200" ]; then
+    echo "FAIL: expected 200 for authenticated GET /, got $UI_CODE" >&2
+    exit 1
+fi
+if ! grep -q '<title>Hayduk' "$BODY"; then
+    echo "FAIL: authenticated UI response missing expected title" >&2
+    exit 1
+fi
+
+echo "PASS: all hayduk smoke tests passed"

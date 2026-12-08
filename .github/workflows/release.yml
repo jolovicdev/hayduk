@@ -29,9 +29,29 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Install Debian packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debhelper devscripts fakeroot
+
+      - name: Build and smoke-test Debian package
+        run: |
+          ./scripts/deb/build.sh --version "${GITHUB_REF_NAME#v}"
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          dpkg-deb -x dist/deb/hayduk_*_amd64.deb "$tmp"
+          HAYDUK_BIN="$tmp/usr/bin/hayduk" ./debian/tests/smoke
+
+      - name: Upload Debian package to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${GITHUB_REF_NAME}" dist/deb/hayduk_*_amd64.deb --clobber
+
       - uses: actions/attest-build-provenance@v2
         with:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
             dist/SHA256SUMS
+            dist/deb/hayduk_*_amd64.deb

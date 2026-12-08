@@ -1,0 +1,37 @@
+Source: hayduk
+Section: net
+Priority: optional
+Maintainer: Kali Developers <devel@kali.org>
+Uploaders: Dušan Jolović <184168873+jolovicdev@users.noreply.github.com>
+Build-Depends:
+ debhelper-compat (= 13),
+ golang-go (>= 2:1.26~),
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+Homepage: https://github.com/jolovicdev/hayduk
+Vcs-Browser: https://github.com/jolovicdev/hayduk
+Vcs-Git: https://github.com/jolovicdev/hayduk.git
+XS-Go-Import-Path: github.com/jolovicdev/hayduk
+
+Package: hayduk
+Architecture: any
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+Built-Using:
+ ${misc:Built-Using},
+Recommends:
+ metasploit-framework,
+Suggests:
+ xdg-utils,
+Description: Web GUI for Metasploit Framework (msfrpcd)
+ Hayduk is a single-binary web interface for Metasploit Framework's RPC
+ daemon (msfrpcd). It runs a local or team-accessible web server with an
+ embedded SolidJS interface and connects to local or remote msfrpcd
+ instances.
+ .
+ Features include an interactive topology graph, host and service inventory,
+ multi-operator shared campaigns with bound per-operator tokens, live
+ consoles and Meterpreter session shells, listener and pivot route
+ management, credential and loot tracking, and offline HTML campaign report
+ export.

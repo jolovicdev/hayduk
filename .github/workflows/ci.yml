@@ -72,3 +72,41 @@ jobs:
         env:
           CGO_ENABLED: 0
         run: go build -trimpath -o /tmp/hayduk ./cmd/hayduk
+
+  deb:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - name: Install Debian packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            debhelper devscripts fakeroot lintian
+
+      - name: Build Debian package offline
+        run: ./scripts/deb/build.sh
+
+      - name: Check package with lintian
+        run: |
+          lintian --fail-on error \
+            dist/deb/hayduk_*.dsc \
+            dist/deb/hayduk_*_amd64.deb
+
+      - name: Run autopkgtest smoke suite on packaged binary
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          dpkg-deb -x dist/deb/hayduk_*_amd64.deb "$tmp"
+          HAYDUK_BIN="$tmp/usr/bin/hayduk" ./debian/tests/smoke

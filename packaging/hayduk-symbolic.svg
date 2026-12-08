@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" fill="none">
+  <title>Hayduk</title>
+  <rect x="9" y="9" width="10" height="22" rx="2" fill="#bebebe"/>
+  <path d="M11 35 H19 V53 A2 2 0 0 1 17 55 H11 A2 2 0 0 1 9 53 V37 A2 2 0 0 1 11 35 Z" fill="#bebebe"/>
+  <path d="M47 9 H53 A2 2 0 0 1 55 11 V27 A2 2 0 0 1 53 29 H45 V11 A2 2 0 0 1 47 9 Z" fill="#bebebe"/>
+  <rect x="45" y="33" width="10" height="22" rx="2" fill="#bebebe"/>
+  <path d="M19 35 H26.5 A1.5 1.5 0 0 0 28 33.5 V26 A5 5 0 0 1 33 21 H45 V29 H37.5 A1.5 1.5 0 0 0 36 30.5 V38 A5 5 0 0 1 31 43 H19 Z" fill="#bebebe"/>
+</svg>
