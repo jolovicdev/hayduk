@@ -98,7 +98,6 @@ type Snapshot struct {
 }
 
 func NewSnapshot(s CampaignState) Snapshot { return NewSnapshotFor("", s) }
-
 func NewSnapshotFor(operator string, s CampaignState) Snapshot {
 	return Snapshot{Type: KindSnapshot, Operator: operator, State: s}
 }
@@ -309,77 +308,58 @@ type ResourceUpdate struct {
 func ConnectionUpdate(c ConnectionState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResConnection, Connection: &c}
 }
-
 func HostsUpdate(h []*HostState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResHosts, Hosts: h}
 }
-
 func ServicesUpdate(s []*ServiceState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResServices, Services: s}
 }
-
 func SessionsUpdate(s map[string]*SessionState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResSessions, Sessions: s}
 }
-
 func JobsUpdate(j map[string]*JobState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResJobs, Jobs: j}
 }
-
 func RoutesUpdate(r []*RouteState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResRoutes, Routes: r}
 }
-
 func CredsUpdate(c []*CredState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResCreds, Creds: c}
 }
-
 func LootUpdate(l []*LootState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResLoot, Loot: l}
 }
-
 func ModulesUpdate(m *ModuleIndex) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResModules, Modules: m}
 }
-
-// ModuleRanksUpdate carries a batch of freshly prefetched module ranks; the
-// client merges it over the cached map.
 func ModuleRanksUpdate(ranks map[string]string) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResModuleRanks, ModuleRanks: ranks}
 }
-
-// OperatorsUpdate carries the connected-operator list (team mode).
 func OperatorsUpdate(names []string) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResOperators, Operators: names}
 }
-
-// OperationsUpdate carries every known operation; the list is small and the
-// client replaces its copy wholesale.
 func OperationsUpdate(ops []*OperationState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResOperations, Operations: ops}
 }
-
-// ListenersUpdate carries the registered handler launches.
 func ListenersUpdate(listeners []*ListenerState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResListeners, Listeners: listeners}
 }
-
 func ConsoleUpdate(operator string, c *ConsoleState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResConsole, Operator: operator, Console: c}
 }
-
 func InteractUpdate(operator string, i *InteractState) ResourceUpdate {
 	return ResourceUpdate{Type: KindResource, Resource: ResInteract, Operator: operator, Interact: i}
 }
 
 // EventMsg appends one entry to the operator-visible event log.
 type EventMsg struct {
-	Type     string    `json:"type"`
-	Seq      int64     `json:"seq"`
-	Time     time.Time `json:"time"`
-	Level    string    `json:"level"`
-	Text     string    `json:"text"`
-	Operator string    `json:"operator,omitempty"`
+	Type      string    `json:"type"`
+	Seq       int64     `json:"seq"`
+	Time      time.Time `json:"time"`
+	Level     string    `json:"level"`
+	Text      string    `json:"text"`
+	Operator  string    `json:"operator,omitempty"`
+	Workspace string    `json:"workspace,omitempty"`
 }
 
 // SessionOutputMsg streams output of the attached session. Session
@@ -689,6 +669,7 @@ type SessionFileUploadParams struct {
 	SID        string `json:"sid"`
 	Path       string `json:"path"`
 	DataBase64 string `json:"dataBase64"`
+	Append     bool   `json:"append,omitempty"`
 }
 
 type SessionPostParams struct {
@@ -754,7 +735,8 @@ type HostAddParams struct {
 }
 
 type HostRefParams struct {
-	Address string `json:"address"`
+	Address   string `json:"address"`
+	Workspace string `json:"workspace,omitempty"`
 }
 
 type ServiceRefParams struct {
@@ -844,7 +826,6 @@ type AttacksPayload struct {
 	Matches []AttackMatch `json:"matches"`
 }
 
-// ServerMessageFromEvent converts an EventEntry to its wire message.
 func ServerMessageFromEvent(e *EventEntry) EventMsg {
-	return EventMsg{Type: KindEvent, Seq: e.Seq, Time: e.Time, Level: e.Level, Text: e.Text, Operator: e.Operator}
+	return EventMsg{Type: KindEvent, Seq: e.Seq, Time: e.Time, Level: e.Level, Text: e.Text, Operator: e.Operator, Workspace: e.Workspace}
 }

@@ -445,6 +445,7 @@ export interface EventMsg {
   level: string;
   text: string;
   operator?: string;
+  workspace?: string;
 }
 /**
  * SessionOutputMsg streams output of the attached session. Session
@@ -849,6 +850,7 @@ export interface SessionFileUploadParams {
   sid: string;
   path: string;
   dataBase64: string;
+  append?: boolean;
 }
 export interface SessionPostParams {
   sid: string;
@@ -907,6 +909,7 @@ export interface HostAddParams {
 }
 export interface HostRefParams {
   address: string;
+  workspace?: string;
 }
 export interface ServiceRefParams {
   host: string;
