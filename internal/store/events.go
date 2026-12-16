@@ -2,8 +2,10 @@ package store
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -13,17 +15,16 @@ import (
 )
 
 const (
-	eventQueueCap   = 4096
-	eventFlushEvery = 500 * time.Millisecond
-	eventFlushBatch = 64
+	eventQueueCap     = 4096
+	eventFlushEvery   = 500 * time.Millisecond
+	eventFlushBatch   = 64
+	maxEventLineBytes = 4 << 20
 )
 
 // maxEventFileSize is a variable so tests can force rotation cheaply.
 var maxEventFileSize int64 = 32 << 20
 
-// eventLog is an append-only JSONL audit log with a bounded producer queue.
-// One goroutine owns the file handle; producers only enqueue, so an operator
-// action never waits on a disk flush.
+// eventLog is an append-only JSONL log owned by one writer goroutine.
 type eventLog struct {
 	path     string
 	ch       chan *protocol.EventEntry
@@ -31,16 +32,15 @@ type eventLog struct {
 	done     chan struct{}
 	wg       sync.WaitGroup
 
-	mu      sync.RWMutex // closed
-	closed  bool
-	writeMu sync.Mutex // file handle, buffered writer, size, err
-	f       *os.File
-	w       *bufio.Writer
-	size    int64
-	err     error
-
-	dropped atomic.Int64
-	queued  atomic.Int64
+	mu            sync.RWMutex // guards closed
+	closed        bool
+	writeMu       sync.Mutex // guards f, w, size, rotateBackoff, err
+	f             *os.File
+	w             *bufio.Writer
+	size          int64
+	rotateBackoff int64
+	err           error
+	dropped       atomic.Int64
 }
 
 func openEventLog(path string) (*eventLog, error) {
@@ -58,7 +58,6 @@ func openEventLog(path string) (*eventLog, error) {
 	return l, nil
 }
 
-// openFile opens or creates the log and sizes the rotation counter.
 func (l *eventLog) openFile() error {
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -69,10 +68,24 @@ func (l *eventLog) openFile() error {
 		f.Close()
 		return err
 	}
-	l.f = f
-	l.w = bufio.NewWriterSize(f, 32<<10)
-	l.size = st.Size()
+	l.f, l.w, l.size = f, bufio.NewWriterSize(f, 32<<10), st.Size()
 	return nil
+}
+
+func (l *eventLog) finishFlush(closeFile bool) error {
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	l.flushLocked()
+	if closeFile {
+		l.closeFileLocked()
+	}
+	return l.err
+}
+
+func (l *eventLog) lastErr() error {
+	l.writeMu.Lock()
+	defer l.writeMu.Unlock()
+	return l.err
 }
 
 func (l *eventLog) run() {
@@ -85,32 +98,37 @@ func (l *eventLog) run() {
 		select {
 		case entry, ok := <-l.ch:
 			if !ok {
-				l.writeMu.Lock()
-				l.flushLocked()
-				l.closeFileLocked()
-				l.writeMu.Unlock()
+				l.finishFlush(true)
 				return
 			}
 			l.writeEntry(entry)
-			l.queued.Add(-1)
-			pending++
-			if pending >= eventFlushBatch {
-				l.writeMu.Lock()
-				l.flushLocked()
-				l.writeMu.Unlock()
+			if pending++; pending >= eventFlushBatch {
+				l.finishFlush(false)
 				pending = 0
 			}
 		case req := <-l.flushReq:
-			l.writeMu.Lock()
-			l.flushLocked()
-			err := l.err
-			l.writeMu.Unlock()
-			req <- err
+			// Drain queued entries before answering so flushNow is FIFO.
+			closing := false
+		drain:
+			for {
+				select {
+				case entry, ok := <-l.ch:
+					if !ok {
+						closing = true
+						break drain
+					}
+					l.writeEntry(entry)
+				default:
+					break drain
+				}
+			}
+			req <- l.finishFlush(closing)
+			if closing {
+				return
+			}
 			pending = 0
 		case <-ticker.C:
-			l.writeMu.Lock()
-			l.flushLocked()
-			l.writeMu.Unlock()
+			l.finishFlush(false)
 			pending = 0
 		}
 	}
@@ -122,13 +140,9 @@ func (l *eventLog) append(entry *protocol.EventEntry) {
 	if l.closed {
 		return
 	}
-	l.queued.Add(1)
 	select {
 	case l.ch <- entry:
 	default:
-		// A disk this far behind is already a problem; dropping the audit
-		// line is preferable to stalling every broadcast behind it.
-		l.queued.Add(-1)
 		l.dropped.Add(1)
 	}
 }
@@ -138,39 +152,58 @@ func (l *eventLog) writeEntry(entry *protocol.EventEntry) {
 	if err != nil {
 		return
 	}
-	line = append(line, '\n')
 	l.writeMu.Lock()
 	defer l.writeMu.Unlock()
 	if l.w == nil {
+		l.dropped.Add(1)
 		return
 	}
-	if l.size >= maxEventFileSize {
+	threshold := maxEventFileSize
+	if l.rotateBackoff > 0 {
+		threshold = l.rotateBackoff
+	}
+	if l.size >= threshold {
 		l.rotateLocked()
+		if l.w == nil {
+			l.dropped.Add(1)
+			return
+		}
 	}
-	if n, err := l.w.Write(line); err != nil {
+	n, err := l.w.Write(line)
+	if err == nil {
+		if err = l.w.WriteByte('\n'); err == nil {
+			n++
+		}
+	}
+	if err != nil {
 		l.err = err
-	} else {
-		l.size += int64(n)
+		return
 	}
+	l.size += int64(n)
 }
 
-// rotateLocked moves the current log aside and starts a fresh one. Holding
-// two files bounds the on-disk history at roughly twice the cap.
 func (l *eventLog) rotateLocked() {
 	l.flushLocked()
 	l.closeFileLocked()
-	_ = os.Rename(l.path, l.path+".1")
+	if err := os.Rename(l.path, l.path+".1"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		l.err = err
+		l.rotateBackoff = max(l.size+maxEventFileSize, l.size+1)
+		if openErr := l.openFile(); openErr != nil {
+			l.err = openErr
+		}
+		return
+	}
+	l.rotateBackoff = 0
 	if err := l.openFile(); err != nil {
 		l.err = err
 	}
 }
 
 func (l *eventLog) flushLocked() {
-	if l.w == nil {
-		return
-	}
-	if err := l.w.Flush(); err != nil {
-		l.err = err
+	if l.w != nil {
+		if err := l.w.Flush(); err != nil {
+			l.err = err
+		}
 	}
 }
 
@@ -180,37 +213,21 @@ func (l *eventLog) closeFileLocked() {
 			l.err = err
 		}
 	}
-	l.f = nil
-	l.w = nil
+	l.f, l.w = nil, nil
 }
 
-// flushNow blocks until every queued write reaches the buffer and the buffer
-// reaches the file. Tests use it; Close drains through the closed channel.
 func (l *eventLog) flushNow() error {
-	// Wait for the writer to consume everything queued before the request.
-	// The channel alone cannot order a flush request behind entries already
-	// in it: select may pick either.
-	for l.queued.Load() > 0 {
-		time.Sleep(time.Millisecond)
-	}
-	l.mu.RLock()
-	if l.closed {
-		l.mu.RUnlock()
-		return nil
-	}
 	req := make(chan error, 1)
 	select {
 	case l.flushReq <- req:
 	case <-l.done:
-		l.mu.RUnlock()
-		return nil
+		return l.lastErr()
 	}
-	l.mu.RUnlock()
 	select {
 	case err := <-req:
 		return err
 	case <-l.done:
-		return nil
+		return l.lastErr()
 	}
 }
 
@@ -224,35 +241,96 @@ func (l *eventLog) close() error {
 	close(l.ch)
 	l.mu.Unlock()
 	l.wg.Wait()
-	l.writeMu.Lock()
-	defer l.writeMu.Unlock()
-	return l.err
+	return l.lastErr()
 }
 
-// readEvents parses one log file, skipping torn or malformed lines.
-func readEvents(path string) ([]*protocol.EventEntry, error) {
+type eventRing struct {
+	buf   []*protocol.EventEntry
+	limit int
+	next  int
+	count int
+}
+
+func newEventRing(limit int) *eventRing {
+	return &eventRing{buf: make([]*protocol.EventEntry, limit), limit: limit}
+}
+
+func (r *eventRing) push(e *protocol.EventEntry) {
+	if r.limit <= 0 {
+		return
+	}
+	r.buf[r.next] = e
+	r.next = (r.next + 1) % r.limit
+	if r.count < r.limit {
+		r.count++
+	}
+}
+
+func (r *eventRing) snapshot() []*protocol.EventEntry {
+	if r.count == 0 {
+		return nil
+	}
+	out := make([]*protocol.EventEntry, r.count)
+	if r.count < r.limit {
+		copy(out, r.buf[:r.count])
+		return out
+	}
+	n := copy(out, r.buf[r.next:])
+	copy(out[n:], r.buf[:r.next])
+	return out
+}
+
+func readEventsInto(path string, ring *eventRing) error {
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return nil
 	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer f.Close()
 
-	var out []*protocol.EventEntry
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64<<10), 4<<20)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	br := bufio.NewReaderSize(f, 64<<10)
+	for {
+		line, tooLong, rerr := readLineLimited(br, maxEventLineBytes)
+		if !tooLong {
+			if line = bytes.TrimRight(line, "\r\n"); len(line) > 0 {
+				var entry protocol.EventEntry
+				if json.Unmarshal(line, &entry) == nil {
+					ring.push(&entry)
+				}
+			}
 		}
-		var entry protocol.EventEntry
-		if err := json.Unmarshal(line, &entry); err != nil {
-			continue
+		if rerr == io.EOF {
+			return nil
 		}
-		out = append(out, &entry)
+		if rerr != nil {
+			return rerr
+		}
 	}
-	return out, scanner.Err()
+}
+
+// readLineLimited reads through the next newline or EOF, capping buffered bytes
+// at maxLen. Lines exceeding maxLen are drained and flagged tooLong.
+func readLineLimited(br *bufio.Reader, maxLen int) (line []byte, tooLong bool, err error) {
+	var buf []byte
+	for {
+		frag, rerr := br.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > maxLen {
+				tooLong, buf = true, nil
+			} else if rerr != bufio.ErrBufferFull && len(buf) == 0 {
+				line = frag
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
+		if !tooLong && line == nil {
+			line = buf
+		}
+		return line, tooLong, rerr
+	}
 }
