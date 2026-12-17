@@ -4,23 +4,29 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// refreshLoop polls the msf database until its run context ends. The ctx is
-// handed in by the bootstrap that owns it, so an old loop can never bind to
-// a newer connection's context.
+const (
+	dbPageSize = 200
+	dbMaxRows  = 100_000
+)
+
+var errNotConnected = errors.New("not connected to msfrpcd")
+
 func (e *Engine) refreshLoop(ctx context.Context) {
-	e.pollState(ctx)
+	ticker := time.NewTicker(e.cfg.RefreshInterval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(e.cfg.RefreshInterval):
+		case <-ticker.C:
 			e.pollState(ctx)
 		case <-e.refreshKick:
 			e.pollState(ctx)
@@ -28,10 +34,6 @@ func (e *Engine) refreshLoop(ctx context.Context) {
 	}
 }
 
-// requestRefresh asks the refresh loop for a sweep after a mutation. The
-// channel is buffered and the send non-blocking: several mutations in one
-// burst collapse into a single refresh, and a command never waits for the
-// database read.
 func (e *Engine) requestRefresh() {
 	select {
 	case e.refreshKick <- struct{}{}:
@@ -39,20 +41,11 @@ func (e *Engine) requestRefresh() {
 	}
 }
 
-// pollState refreshes the database and reconciles sessions together: they
-// touch different resources and both are RPC round trips, so serializing them
-// only delays the next tick.
 func (e *Engine) pollState(ctx context.Context) {
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_ = e.refreshDB(ctx)
-	}()
-	go func() {
-		defer wg.Done()
-		e.reconcileSessions(ctx)
-	}()
+	go func() { defer wg.Done(); _ = e.refreshDB(ctx) }()
+	go func() { defer wg.Done(); e.reconcileSessions(ctx) }()
 	wg.Wait()
 }
 
@@ -62,33 +55,13 @@ func (e *Engine) runContext() context.Context {
 	return e.runCtx
 }
 
-// refreshDB pulls hosts/services/creds/loot/workspace and diffs against
-// current state, emitting events for what is new. Errors are logged as
-// events and do not stop the loop.
-var errNotConnected = errors.New("not connected to msfrpcd")
-
 func (e *Engine) refreshDB(ctx context.Context) error {
 	e.refreshMu.Lock()
 	defer e.refreshMu.Unlock()
-	return e.refreshDBLocked(ctx)
+	return e.refreshDBLocked(ctx, false)
 }
 
-const (
-	// dbPageSize bounds one db.* RPC read. msf caps unpaged reads at its own
-	// default limit of 100 rows, so one naked call silently truncates every
-	// collection of a larger workspace.
-	dbPageSize = 200
-	// dbMaxRows bounds the page walk so a daemon answering every page full
-	// (or ignoring offset entirely) cannot loop forever.
-	dbMaxRows = 100_000
-)
-
-// fetchAllPages walks a db collection's limit/offset pages until a short page
-// arrives, pinning the workspace into every request. All pages of one
-// collection are fetched or none are committed: callers get an error, never a
-// silently partial collection. A collection of exactly dbMaxRows ends with
-// one empty page past its last full page; only rows beyond the cap error.
-func fetchAllPages[T any](ctx context.Context, workspace string, fetch func(ctx context.Context, opts map[string]interface{}) ([]*T, error)) ([]*T, error) {
+func fetchAllPages[T any](ctx context.Context, workspace string, fetch func(context.Context, map[string]interface{}) ([]*T, error)) ([]*T, error) {
 	var out []*T
 	for page := 0; ; page++ {
 		rows, err := fetch(ctx, map[string]interface{}{
@@ -109,184 +82,162 @@ func fetchAllPages[T any](ctx context.Context, workspace string, fetch func(ctx 
 	}
 }
 
-// fetchWorkspaceCollections reads the four database tables concurrently.
-// Each is an independent RPC round trip and msfrpcd answers them in parallel,
-// so a slow collection no longer serializes the whole refresh. All four reads
-// still finish (or fail) before any state is committed, preserving the
-// all-or-nothing refresh contract.
+func firstParallelErr(parentCtx context.Context, errs <-chan error) error {
+	var first, canceled error
+	for e := range errs {
+		if e == nil {
+			continue
+		}
+		if parentCtx.Err() == nil && errors.Is(e, context.Canceled) {
+			if canceled == nil {
+				canceled = e
+			}
+			continue
+		}
+		if first == nil {
+			first = e
+		}
+	}
+	if first != nil {
+		return first
+	}
+	return canceled
+}
+
 func fetchWorkspaceCollections(
-	ctx context.Context, db *gomsf.DbManager, workspace string,
-) (hosts []*gomsf.Host, services []*gomsf.Service, creds []*gomsf.Credential, loots []*gomsf.Loot, err error) {
+	ctx context.Context, db *msfrpc.DB, workspace string,
+) (hosts []*msfrpc.Host, services []*msfrpc.Service, creds []*msfrpc.Credential, loots []*msfrpc.Loot, err error) {
+	subCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var wg sync.WaitGroup
 	errs := make(chan error, 4)
-	collect := func(name string, fetch func() (any, error)) {
+	run := func(name string, fn func() error) {
 		defer wg.Done()
-		rows, e := fetch()
-		if e != nil {
+		if e := fn(); e != nil {
 			errs <- fmt.Errorf("%s: %w", name, e)
-			return
+			cancel()
 		}
-		switch v := rows.(type) {
-		case []*gomsf.Host:
-			hosts = v
-		case []*gomsf.Service:
-			services = v
-		case []*gomsf.Credential:
-			creds = v
-		case []*gomsf.Loot:
-			loots = v
-		}
-		errs <- nil
 	}
 	wg.Add(4)
-	go collect("hosts", func() (any, error) { return fetchAllPages(ctx, workspace, db.Hosts) })
-	go collect("services", func() (any, error) { return fetchAllPages(ctx, workspace, db.Services) })
-	go collect("creds", func() (any, error) { return fetchAllPages(ctx, workspace, db.Creds) })
-	go collect("loots", func() (any, error) { return fetchAllPages(ctx, workspace, db.Loots) })
+	go run("hosts", func() (e error) { hosts, e = fetchAllPages(subCtx, workspace, db.Hosts); return })
+	go run("services", func() (e error) { services, e = fetchAllPages(subCtx, workspace, db.Services); return })
+	go run("creds", func() (e error) { creds, e = fetchAllPages(subCtx, workspace, db.Creds); return })
+	go run("loots", func() (e error) { loots, e = fetchAllPages(subCtx, workspace, db.Loots); return })
 	wg.Wait()
 	close(errs)
-	for e := range errs {
-		if e != nil && err == nil {
-			err = e
-		}
-	}
+	err = firstParallelErr(ctx, errs)
 	return
 }
 
-// refreshDBLocked is refreshDB for callers already holding refreshMu -
-// workspace.set uses it so its clear-plus-reload transition cannot be
-// interleaved with a periodic refresh that still read the old workspace.
-func (e *Engine) refreshDBLocked(ctx context.Context) error {
+func (e *Engine) refreshDBLocked(ctx context.Context, suppressDiscovery bool) error {
 	e.mu.Lock()
-	rpc := e.rpc
-	gen := e.gen
-	pinned := e.conn.Workspace
+	rpc, gen, pinned := e.rpc, e.gen, e.conn.Workspace
 	e.mu.Unlock()
 	if rpc == nil {
 		return errNotConnected
 	}
 
-	db := gomsf.NewDbManager(rpc)
-	// The workspace is read once and pinned into every collection page: an
-	// operator switching workspaces in the raw msf console mid-refresh must
-	// not mix one refresh's rows across two workspaces.
+	db := msfrpc.NewDB(rpc)
 	if current, _ := db.CurrentWorkspace(ctx); current != "" {
 		pinned = current
 	}
 	hosts, services, creds, loots, err := fetchWorkspaceCollections(ctx, db, pinned)
 	if err != nil {
-		e.eventfOpIn(pinned, "", protocol.LevelWarn, "db refresh failed: %v", err)
+		e.mu.Lock()
+		stale := ctx.Err() != nil || e.gen != gen
+		e.mu.Unlock()
+		if !stale {
+			e.eventfOpIn(pinned, "", protocol.LevelWarn, "db refresh failed: %v", err)
+		}
 		return err
 	}
-	workspace := pinned
 
 	newHosts := hostStates(hosts)
 	newServices := serviceStates(services)
 	newCreds := credStates(creds)
 	newLoot := lootStates(loots)
 
-	// Snapshot the committed collections, then diff outside the engine lock:
-	// signing and sorting every host/service must not stall broadcasts or
-	// commands. Collections are copy-on-write, so the snapshots stay valid
-	// until the generation/commit check below.
 	e.mu.Lock()
 	if e.gen != gen || e.rpc == nil {
 		e.mu.Unlock()
 		return errSuperseded
 	}
-	oldHosts := e.hosts
-	oldServices := e.services
-	oldCreds := e.creds
-	oldLoot := e.loot
-	oldWorkspace := e.conn.Workspace
+	oldHosts, oldServices, oldCreds, oldLoot, oldWorkspace := e.hosts, e.services, e.creds, e.loot, e.conn.Workspace
 	e.mu.Unlock()
 
-	known := make(map[string]bool, len(oldHosts))
-	for _, h := range oldHosts {
-		known[h.Address] = true
-	}
+	hostsChanged := !sameComparableSlice(oldHosts, newHosts)
+	servicesChanged := !sameComparableSlice(oldServices, newServices)
+	credsChanged := !sameComparableSlice(oldCreds, newCreds)
+	lootChanged := !sameComparableSlice(oldLoot, newLoot)
+	wsChanged := pinned != "" && pinned != oldWorkspace
+
 	var discovered []*protocol.HostState
-	for _, h := range newHosts {
-		if !known[h.Address] {
-			discovered = append(discovered, h)
+	if hostsChanged && !suppressDiscovery && !wsChanged {
+		known := make(map[string]struct{}, len(oldHosts))
+		for _, h := range oldHosts {
+			known[h.Address] = struct{}{}
+		}
+		for _, h := range newHosts {
+			if _, ok := known[h.Address]; !ok {
+				discovered = append(discovered, h)
+			}
 		}
 	}
 	credDelta := len(newCreds) - len(oldCreds)
 
-	hostsChanged := !sameHosts(oldHosts, newHosts)
-	servicesChanged := !sameServices(oldServices, newServices)
-	credsChanged := !sameCreds(oldCreds, newCreds)
-	lootChanged := !sameLoot(oldLoot, newLoot)
-	wsChanged := workspace != "" && workspace != oldWorkspace
-
 	e.mu.Lock()
 	if e.gen != gen || e.rpc == nil {
-		// the link was torn down or replaced while the diff was in flight;
-		// committing would clobber the newer connection's state
 		e.mu.Unlock()
 		return errSuperseded
 	}
-	e.hosts = newHosts
-	e.services = newServices
-	e.creds = newCreds
-	e.loot = newLoot
-	// the round trip proves the link healthy; the monitor's streak starts over
 	e.errStreak = 0
-	if wsChanged {
-		e.conn.Workspace = workspace
-		e.logf(protocol.LevelInfo, "workspace changed to %s", workspace)
-	}
-	// discovered rows belong to the workspace this refresh pinned, not to
-	// whatever the connection says by the time the commit lands
-	for _, h := range discovered {
-		e.logfIn(workspace, "", protocol.LevelInfo, "discovered host %s (%s)", h.Address, hostLabel(h.Name))
-	}
-	if credDelta > 0 {
-		e.logfIn(workspace, "", protocol.LevelSuccess, "%d new credentials", credDelta)
-	}
-	if wsChanged {
-		e.bus.send(protocol.ConnectionUpdate(e.conn))
+	if !hostsChanged && !servicesChanged && !credsChanged && !lootChanged && !wsChanged {
+		e.mu.Unlock()
+		return nil
 	}
 	if hostsChanged {
+		e.hosts = newHosts
 		e.bus.send(protocol.HostsUpdate(newHosts))
 	}
 	if servicesChanged {
+		e.services = newServices
 		e.bus.send(protocol.ServicesUpdate(newServices))
 	}
 	if credsChanged {
+		e.creds = newCreds
 		e.bus.send(protocol.CredsUpdate(newCreds))
 	}
 	if lootChanged {
+		e.loot = newLoot
 		e.bus.send(protocol.LootUpdate(newLoot))
+	}
+	if wsChanged {
+		e.conn.Workspace = pinned
+		e.logf(protocol.LevelInfo, "workspace changed to %s", pinned)
+		e.bus.send(protocol.ConnectionUpdate(e.conn))
+	}
+	if !suppressDiscovery && !wsChanged {
+		for _, h := range discovered {
+			e.logfIn(pinned, "", protocol.LevelInfo, "discovered host %s (%s)", h.Address, hostLabel(h.Name))
+		}
+		if credDelta > 0 {
+			e.logfIn(pinned, "", protocol.LevelSuccess, "%d new credentials", credDelta)
+		}
 	}
 	e.mu.Unlock()
 	return nil
 }
 
-// The same-* comparators ignore order and compare content: a host whose os
-// fingerprint ripened, or a service whose name resolved, must reach browsers
-// even though the collection length did not move. Each protocol row is a flat
-// comparable struct, so steady-state polls take an allocation-free linear pass
-// and fall back to O(n) frequency maps only when row order changes.
-
-func sameHosts(a, b []*protocol.HostState) bool       { return sameComparableSlice(a, b) }
-func sameServices(a, b []*protocol.ServiceState) bool { return sameComparableSlice(a, b) }
-func sameCreds(a, b []*protocol.CredState) bool       { return sameComparableSlice(a, b) }
-func sameLoot(a, b []*protocol.LootState) bool        { return sameComparableSlice(a, b) }
-
+// sameComparableSlice ignores order: fast zero-alloc pass via slices.EqualFunc,
+// falling back to a frequency map only when order differs.
 func sameComparableSlice[T comparable](a, b []*T) bool {
+	if slices.EqualFunc(a, b, func(x, y *T) bool {
+		return (x == nil) == (y == nil) && (x == nil || *x == *y)
+	}) {
+		return true
+	}
 	if len(a) != len(b) {
 		return false
-	}
-	ordered := true
-	for i := range a {
-		if (a[i] == nil) != (b[i] == nil) || (a[i] != nil && *a[i] != *b[i]) {
-			ordered = false
-			break
-		}
-	}
-	if ordered {
-		return true
 	}
 	counts := make(map[T]int, len(a))
 	nils := 0

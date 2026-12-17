@@ -1,191 +1,152 @@
 package engine
 
 import (
+	"cmp"
 	"encoding/json"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// Matches use service tokens in module paths, such as windows/smb/ for SMB.
-// Versions and patch levels are not checked.
-
 const attackMatchCap = 200
 
-// serviceAliases normalize database service names that do not carry their
-// protocol in the string itself.
-var serviceAliases = map[string]string{
-	"microsoft-ds":  "smb",
-	"netbios-ssn":   "smb",
-	"ms-wbt-server": "rdp",
-	"ms-sql-s":      "mssql",
-	"ms-sql-m":      "mssql",
-	"http-proxy":    "http",
-	"https-alt":     "http",
-	"domain":        "dns",
-	"postgresql":    "postgres",
-	"imaps":         "imap",
-	"pop3s":         "pop3",
-	"ssl/mysql":     "mysql",
-}
+var (
+	serviceAliases = map[string]string{
+		"microsoft-ds": "smb", "netbios-ssn": "smb", "ms-wbt-server": "rdp",
+		"ms-sql-s": "mssql", "ms-sql-m": "mssql", "http-proxy": "http", "https-alt": "http",
+		"domain": "dns", "postgresql": "postgres", "imaps": "imap", "pop3s": "pop3",
+	}
+	portServices = map[int]string{
+		21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp", 53: "dns", 80: "http", 88: "kerberos",
+		110: "pop3", 139: "netbios", 143: "imap", 161: "snmp", 389: "ldap", 443: "http", 445: "smb",
+		591: "http", 993: "imap", 995: "pop3", 1433: "mssql", 2049: "nfs", 3306: "mysql",
+		3389: "rdp", 5432: "postgres", 5900: "vnc", 6379: "redis", 8000: "http", 8080: "http",
+		8443: "http", 27017: "mongodb",
+	}
+	junkServices  = map[string]bool{"unknown": true, "tcpwrapped": true, "service": true, "tcp": true, "udp": true, "ssl": true, "tls": true, "ip": true}
+	nonRemoteCats = map[string]bool{"local": true, "fileformat": true, "dos": true, "browser": true, "capture": true, "evasion": true}
+	osPlatforms   = map[string]bool{
+		"windows": true, "linux": true, "unix": true, "netware": true, "solaris": true,
+		"aix": true, "android": true, "apple_ios": true, "osx": true, "macos": true,
+		"bsd": true, "bsdi": true, "freebsd": true, "openbsd": true, "irix": true,
+		"hpux": true, "novell": true, "mainframe": true,
+	}
+	osPrefixes = []struct{ sub, prefix string }{
+		{"windows", "windows"}, {"mac os", "osx"}, {"macos", "osx"}, {"darwin", "osx"},
+		{"osx", "osx"}, {"os x", "osx"}, {"android", "android"}, {"freebsd", "freebsd"},
+		{"openbsd", "openbsd"}, {"solaris", "solaris"}, {"sunos", "solaris"},
+		{"linux", "linux"}, {"unix", "unix"},
+	}
+	rankWeights = map[string]int{"excellent": 7, "great": 6, "good": 5, "normal": 4, "average": 2, "low": 1, "manual": 0}
+)
 
-var portServices = map[int]string{
-	139: "netbios", 445: "smb",
-	80: "http", 443: "http", 591: "http", 8000: "http", 8080: "http", 8443: "http",
-	21: "ftp", 22: "ssh", 23: "telnet", 25: "smtp",
-	53: "dns", 88: "kerberos", 161: "snmp", 389: "ldap",
-	143: "imap", 110: "pop3", 993: "imap", 995: "pop3",
-	1433: "mssql", 3306: "mysql", 3389: "rdp", 5432: "postgres",
-	5900: "vnc", 6379: "redis", 2049: "nfs", 27017: "mongodb",
-}
-
-// generic layer names scanners record as service names: they say nothing
-// about which module fits and would match nearly every module path
-var junkServices = map[string]bool{
-	"unknown": true, "tcpwrapped": true, "service": true,
-	"tcp": true, "udp": true, "ssl": true, "tls": true, "ip": true,
-}
-
-// exploit categories that never fire at a host over the wire. Matching
-// them would push operators - and Hail Mary - at file format bugs, local
-// privilege escalations and denial of service modules.
-var nonRemoteCats = map[string]bool{
-	"local": true, "fileformat": true, "dos": true,
-	"browser": true, "capture": true, "evasion": true,
-}
-
-// serviceToken normalizes a database service to the token module paths use.
 func serviceToken(name string, port int) string {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
 		return portServices[port]
 	}
-	if junkServices[name] {
+	name = strings.TrimPrefix(strings.TrimPrefix(name, "ssl/"), "tls/")
+	if name == "" || junkServices[name] {
 		return ""
 	}
 	if alias, ok := serviceAliases[name]; ok {
 		return alias
 	}
-	if strings.Contains(name, "http") {
-		return "http"
-	}
-	if strings.Contains(name, "smb") {
-		return "smb"
-	}
-	if name == "unknown" || name == "tcpwrapped" || name == "service" {
-		return ""
+	for _, tok := range []string{"http", "smb"} {
+		if strings.Contains(name, tok) {
+			return tok
+		}
 	}
 	return name
 }
 
 func osPathPrefix(osName string) string {
 	osName = strings.ToLower(osName)
-	switch {
-	case strings.Contains(osName, "windows"):
-		return "windows"
-	case strings.Contains(osName, "linux"):
-		return "linux"
-	case strings.Contains(osName, "unix"):
-		return "unix"
+	for _, p := range osPrefixes {
+		if strings.Contains(osName, p.sub) {
+			return p.prefix
+		}
 	}
 	return ""
 }
 
-// msf exploit path platforms. With a known host OS, modules for another
-// platform cannot fire; multi-platform and language exploits always stay.
-var osPlatforms = map[string]bool{
-	"windows": true, "linux": true, "unix": true, "netware": true,
-	"solaris": true, "aix": true, "android": true, "apple_ios": true,
-	"bsd": true, "bsdi": true, "freebsd": true, "openbsd": true,
-	"irix": true, "hpux": true, "novell": true, "mainframe": true,
+func platformAllowed(plat, prefix string) bool {
+	return prefix == "" || plat == "" || plat == prefix ||
+		(prefix == "osx" && plat == "macos") ||
+		(plat == "unix" && prefix == "linux") ||
+		(plat == "linux" && prefix == "unix")
 }
 
-// remoteForOS reports whether an exploit refname's segments describe a
-// module that can fire at this host over the wire.
-func remoteForOS(segs []string, prefix string) bool {
-	for _, seg := range segs {
-		if nonRemoteCats[seg] {
-			return false
-		}
-	}
-	if prefix == "" || len(segs) == 0 {
-		return true
-	}
-	plat := segs[0]
-	if !osPlatforms[plat] {
-		return true
-	}
-	if plat == prefix {
-		return true
-	}
-	// linux and unix exploits cover each other's userlands
-	return (plat == "unix" && prefix == "linux") || (plat == "linux" && prefix == "unix")
-}
-
-// serviceOpen keeps rows whose state says the port is reachable. An empty
-// state counts: not every scanner records one.
-func serviceOpen(s *protocol.ServiceState) bool {
-	return s.State == "" || s.State == "open"
-}
-
-// tokHit is one service token's match target: the port a suggestion should
-// send RPORT to, and whether a real service name fingerprinted that port.
 type tokHit struct {
 	port  int
 	named bool
 }
 
-// attackEntry is an exploit refname prepared once for matching. Hail Mary
-// evaluates thousands of names across several hosts; lowercasing and
-// splitting them per host made the difference under the engine lock.
+type attackIndex struct {
+	entries      []attackEntry
+	bySeg, byTok map[string][]int
+}
+
 type attackEntry struct {
-	name  string
-	lower string
-	segs  []string
+	name, plat, rkey string
+	segs             []string
+	idx              *attackIndex
+}
+
+func appendUniqueIdx(m map[string][]int, key string, i int) {
+	if list := m[key]; len(list) == 0 || list[len(list)-1] != i {
+		m[key] = append(list, i)
+	}
 }
 
 func prepareAttacks(exploits []string) []attackEntry {
-	out := make([]attackEntry, 0, len(exploits))
+	entries := make([]attackEntry, 0, len(exploits))
+	bySeg := make(map[string][]int, len(exploits))
+	byTok := make(map[string][]int, len(exploits))
 	for _, name := range exploits {
-		lower := strings.ToLower(name)
-		out = append(out, attackEntry{name: name, lower: lower, segs: strings.Split(lower, "/")})
+		segs := strings.Split(strings.ToLower(name), "/")
+		if slices.ContainsFunc(segs, func(s string) bool { return nonRemoteCats[s] }) {
+			continue
+		}
+		plat := ""
+		if len(segs) > 0 && osPlatforms[segs[0]] {
+			plat = segs[0]
+		}
+		ei := len(entries)
+		entries = append(entries, attackEntry{name: name, plat: plat, rkey: rankKey(msfrpc.ExploitModuleType, name), segs: segs})
+		for _, seg := range segs {
+			appendUniqueIdx(bySeg, seg, ei)
+			if strings.ContainsRune(seg, '_') {
+				for part := range strings.SplitSeq(seg, "_") {
+					if part != "" && part != seg {
+						appendUniqueIdx(byTok, part, ei)
+					}
+				}
+			}
+		}
 	}
-	return out
+	if len(entries) == 0 {
+		return nil
+	}
+	entries[0].idx = &attackIndex{entries: entries, bySeg: bySeg, byTok: byTok}
+	return entries
 }
 
-// exploitRankWeight orders Metasploit reliability ranks for Find Attacks and
-// Hail Mary. Known high ranks rise above uncached entries, and low/manual
-// modules sink below them so Hail Mary spends its per-host cap on reliable hits.
 func exploitRankWeight(rank string) int {
-	switch strings.ToLower(strings.TrimSpace(rank)) {
-	case "excellent":
-		return 7
-	case "great":
-		return 6
-	case "good":
-		return 5
-	case "normal":
-		return 4
-	case "":
-		return 3
-	case "average":
-		return 2
-	case "low":
-		return 1
-	case "manual":
-		return 0
-	default:
-		return 3
+	if w, ok := rankWeights[strings.ToLower(strings.TrimSpace(rank))]; ok {
+		return w
 	}
+	return 3
 }
 
-func lookupExploitRank(ranks map[string]string, name string) string {
+func lookupExploitRank(ranks map[string]string, name, rkey string) string {
 	if len(ranks) == 0 {
 		return ""
 	}
-	if r, ok := ranks[rankKey(gomsf.ExploitModuleType, name)]; ok {
+	if r, ok := ranks[rkey]; ok {
 		return r
 	}
 	return ranks[name]
@@ -196,13 +157,9 @@ func matchAttacks(exploits []string, services []*protocol.ServiceState, osName s
 }
 
 func matchPreparedAttacks(entries []attackEntry, services []*protocol.ServiceState, osName string, ranks map[string]string) []protocol.AttackMatch {
-	// tokenPorts maps every service token to the port a match should
-	// target. A row whose service name produced the token is a fingerprint
-	// and wins over the well-known-port guess; among equals the lowest port
-	// wins so the choice never depends on database row order.
 	tokenPorts := make(map[string]tokHit)
 	for _, s := range services {
-		if s == nil || !serviceOpen(s) {
+		if s == nil || (s.State != "" && s.State != "open") {
 			continue
 		}
 		t := serviceToken(s.Name, s.Port)
@@ -210,117 +167,164 @@ func matchPreparedAttacks(entries []attackEntry, services []*protocol.ServiceSta
 			continue
 		}
 		named := strings.TrimSpace(s.Name) != ""
-		prev, ok := tokenPorts[t]
-		keep := !ok ||
-			(named != prev.named && named) ||
-			(named == prev.named && s.Port > 0 && (prev.port == 0 || s.Port < prev.port))
-		if keep {
+		if prev, ok := tokenPorts[t]; !ok || (named && !prev.named) || (named == prev.named && s.Port > 0 && (prev.port == 0 || s.Port < prev.port)) {
 			tokenPorts[t] = tokHit{port: s.Port, named: named}
 		}
 	}
-	if len(tokenPorts) == 0 {
-		return nil
+	if len(tokenPorts) == 0 || len(entries) == 0 {
+		return []protocol.AttackMatch{}
+	}
+	idx := entries[0].idx
+	if idx == nil {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.name
+		}
+		rebuilt := prepareAttacks(names)
+		if len(rebuilt) == 0 {
+			return []protocol.AttackMatch{}
+		}
+		idx = rebuilt[0].idx
 	}
 	prefix := osPathPrefix(osName)
+	tokens := slices.Sorted(maps.Keys(tokenPorts))
+	hits := make(map[int]string)
+	var segPos map[int]int
+	for _, tok := range tokens {
+		for _, ei := range idx.bySeg[tok] {
+			e := idx.entries[ei]
+			if !platformAllowed(e.plat, prefix) {
+				continue
+			}
+			prevTok, dup := hits[ei]
+			if !dup {
+				hits[ei] = tok
+				continue
+			}
+			if segPos == nil {
+				segPos = make(map[int]int)
+			}
+			prevPos, ok := segPos[ei]
+			if !ok {
+				prevPos = slices.Index(e.segs, prevTok)
+			}
+			if pos := slices.Index(e.segs, tok); pos < prevPos {
+				segPos[ei], hits[ei] = pos, tok
+			} else if !ok {
+				segPos[ei] = prevPos
+			}
+		}
+	}
+	for _, tok := range tokens {
+		for _, ei := range idx.byTok[tok] {
+			if _, ok := hits[ei]; !ok && platformAllowed(idx.entries[ei].plat, prefix) {
+				hits[ei] = tok
+			}
+		}
+		if strings.ContainsRune(tok, '_') {
+			for ei, e := range idx.entries {
+				if _, ok := hits[ei]; !ok && platformAllowed(e.plat, prefix) && slices.ContainsFunc(e.segs, func(s string) bool { return hasDelimitedToken(s, tok) }) {
+					hits[ei] = tok
+				}
+			}
+		}
+	}
 
+	reasons := make(map[string][2]string, len(tokens))
+	for _, tok := range tokens {
+		base := "service " + tok
+		osReason := base
+		if prefix != "" {
+			osReason += " · " + prefix
+		}
+		reasons[tok] = [2]string{base, osReason}
+	}
 	type ranked struct {
 		match      protocol.AttackMatch
 		osFirst    bool
 		rankWeight int
 	}
-	var found []ranked
-	for _, entry := range entries {
-		if !remoteForOS(entry.segs, prefix) {
-			continue
-		}
-		token := matchTokenSegments(entry.lower, entry.segs, tokenPorts)
-		if token == "" {
-			continue
-		}
-		reason := "service " + token
-		osFirst := prefix != "" && strings.HasPrefix(entry.lower, prefix+"/")
+	found := make([]ranked, 0, len(hits))
+	for ei, tok := range hits {
+		e := idx.entries[ei]
+		osFirst := prefix != "" && len(e.segs) > 1 && e.segs[0] == prefix
+		ri := 0
 		if osFirst {
-			reason += " · " + prefix
+			ri = 1
 		}
-		rank := lookupExploitRank(ranks, entry.name)
+		rank := lookupExploitRank(ranks, e.name, e.rkey)
 		found = append(found, ranked{
-			match: protocol.AttackMatch{
-				Name: entry.name, Reason: reason, Port: tokenPorts[token].port, Rank: rank,
-			},
+			match:      protocol.AttackMatch{Name: e.name, Reason: reasons[tok][ri], Port: tokenPorts[tok].port, Rank: rank},
 			osFirst:    osFirst,
 			rankWeight: exploitRankWeight(rank),
 		})
 	}
-	sort.SliceStable(found, func(i, j int) bool {
-		if found[i].osFirst != found[j].osFirst {
-			return found[i].osFirst
+	slices.SortFunc(found, func(a, b ranked) int {
+		if a.osFirst != b.osFirst {
+			if a.osFirst {
+				return -1
+			}
+			return 1
 		}
-		if found[i].rankWeight != found[j].rankWeight {
-			return found[i].rankWeight > found[j].rankWeight
-		}
-		return found[i].match.Name < found[j].match.Name
+		return cmp.Or(cmp.Compare(b.rankWeight, a.rankWeight), cmp.Compare(a.match.Name, b.match.Name))
 	})
-	matches := make([]protocol.AttackMatch, 0, len(found))
-	for _, f := range found {
-		matches = append(matches, f.match)
-	}
-	if len(matches) > attackMatchCap {
-		matches = matches[:attackMatchCap]
+	matches := make([]protocol.AttackMatch, min(len(found), attackMatchCap))
+	for i := range matches {
+		matches[i] = found[i].match
 	}
 	return matches
 }
 
-// matchToken picks the service token an exploit refname matches on. A token
-// that IS one of the path segments wins - linux/http/x is an http module
-// even when "ssh" appears later in its name - and the lexicographically
-// first substring match otherwise, so the same module never resolves to a
-// different service between runs.
-func matchTokenSegments(lower string, segs []string, tokenPorts map[string]tokHit) string {
-	for _, seg := range segs {
-		if _, ok := tokenPorts[seg]; ok {
-			return seg
-		}
+func hasDelimitedToken(seg, tok string) bool {
+	if tok == "" {
+		return false
 	}
-	best := ""
-	for t := range tokenPorts {
-		if strings.Contains(lower, t) && (best == "" || t < best) {
-			best = t
+	for start := 0; start <= len(seg)-len(tok); {
+		idx := strings.Index(seg[start:], tok)
+		if idx < 0 {
+			return false
 		}
+		pos, end := start+idx, start+idx+len(tok)
+		if (pos == 0 || seg[pos-1] == '_') && (end == len(seg) || seg[end] == '_') {
+			return true
+		}
+		start = pos + 1
 	}
-	return best
+	return false
 }
 
-func (e *Engine) attacksFind(host string) (json.RawMessage, *protocol.ErrorBody) {
+// snapshotForAttacks copies immutable host/service pointers under e.mu so matching runs unlocked.
+func (e *Engine) snapshotForAttacks(hostSet map[string]bool) ([]attackEntry, []string, map[string]string, []*protocol.HostState, []*protocol.ServiceState) {
 	e.mu.Lock()
-	var hs *protocol.HostState
+	defer e.mu.Unlock()
+	var exploits []string
+	if len(e.preparedAttacks) == 0 && e.modules != nil {
+		exploits = slices.Clone(e.modules.Exploits)
+	}
+	var hosts []*protocol.HostState
 	for _, h := range e.hosts {
-		if h != nil && h.Address == host {
-			hs = h
-			break
+		if h != nil && hostSet[h.Address] {
+			hosts = append(hosts, h)
 		}
 	}
 	var svcs []*protocol.ServiceState
-	for _, s := range e.services {
-		if s != nil && s.Host == host {
-			svcs = append(svcs, s)
+	if len(hosts) > 0 {
+		for _, s := range e.services {
+			if s != nil && hostSet[s.Host] {
+				svcs = append(svcs, s)
+			}
 		}
 	}
-	catalogue := e.preparedAttacks
-	var exploits []string
-	if len(catalogue) == 0 && e.modules != nil {
-		exploits = e.modules.Exploits
-	}
-	ranks := copyMap(e.moduleRanks)
-	e.mu.Unlock()
+	return e.preparedAttacks, exploits, maps.Clone(e.moduleRanks), hosts, svcs
+}
 
-	if hs == nil {
-		return nil, &protocol.ErrorBody{Code: protocol.CodeBadParams, Message: "no such host: " + host}
+func (e *Engine) attacksFind(host string) (json.RawMessage, *protocol.ErrorBody) {
+	catalogue, exploits, ranks, hosts, svcs := e.snapshotForAttacks(map[string]bool{host: true})
+	if len(hosts) == 0 {
+		return nil, badParam("no such host: " + host)
 	}
 	if len(catalogue) == 0 && len(exploits) > 0 {
 		catalogue = prepareAttacks(exploits)
 	}
-	return mustJSON(protocol.AttacksPayload{
-		Host:    host,
-		Matches: matchPreparedAttacks(catalogue, svcs, hs.OSName, ranks),
-	}), nil
+	return mustJSON(protocol.AttacksPayload{Host: host, Matches: matchPreparedAttacks(catalogue, svcs, hosts[0].OSName, ranks)}), nil
 }

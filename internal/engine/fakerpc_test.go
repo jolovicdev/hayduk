@@ -7,17 +7,17 @@ import (
 	"sync"
 	"sync/atomic"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 )
 
 // fakeRPC scripts RPC responses per method. Handlers may be swapped at any
 // time from tests; later calls see the new behavior.
 type fakeRPC struct {
 	mu       sync.Mutex
-	handlers map[gomsf.MsfRpcMethod]func(args ...interface{}) (interface{}, error)
+	handlers map[msfrpc.Method]func(args ...interface{}) (interface{}, error)
 }
 
-func (f *fakeRPC) Call(_ context.Context, method gomsf.MsfRpcMethod, args ...interface{}) (interface{}, error) {
+func (f *fakeRPC) Call(_ context.Context, method msfrpc.Method, args ...interface{}) (interface{}, error) {
 	f.mu.Lock()
 	h, ok := f.handlers[method]
 	f.mu.Unlock()
@@ -27,16 +27,16 @@ func (f *fakeRPC) Call(_ context.Context, method gomsf.MsfRpcMethod, args ...int
 	return h(args...)
 }
 
-func (f *fakeRPC) set(method gomsf.MsfRpcMethod, h func(args ...interface{}) (interface{}, error)) {
+func (f *fakeRPC) set(method msfrpc.Method, h func(args ...interface{}) (interface{}, error)) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.handlers == nil {
-		f.handlers = make(map[gomsf.MsfRpcMethod]func(args ...interface{}) (interface{}, error))
+		f.handlers = make(map[msfrpc.Method]func(args ...interface{}) (interface{}, error))
 	}
 	f.handlers[method] = h
 }
 
-func (f *fakeRPC) setList(method gomsf.MsfRpcMethod, key string, items ...string) {
+func (f *fakeRPC) setList(method msfrpc.Method, key string, items ...string) {
 	f.set(method, func(args ...interface{}) (interface{}, error) {
 		list := make([]interface{}, len(items))
 		for i, it := range items {
@@ -46,7 +46,7 @@ func (f *fakeRPC) setList(method gomsf.MsfRpcMethod, key string, items ...string
 	})
 }
 
-func (f *fakeRPC) setError(method gomsf.MsfRpcMethod, err error) {
+func (f *fakeRPC) setError(method msfrpc.Method, err error) {
 	f.set(method, func(args ...interface{}) (interface{}, error) {
 		return nil, err
 	})
@@ -55,43 +55,43 @@ func (f *fakeRPC) setError(method gomsf.MsfRpcMethod, err error) {
 // stdFake answers the bootstrap calls every connect test needs.
 func stdFake() *fakeRPC {
 	f := &fakeRPC{}
-	f.set(gomsf.AuthLogin, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.AuthLogin, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"result": "success", "token": "tok"}, nil
 	})
-	f.set(gomsf.CoreVersion, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.CoreVersion, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"version": "6.5.2", "ruby": "3.3", "api": "1.0"}, nil
 	})
-	f.set(gomsf.SessionList, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.SessionList, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{}, nil
 	})
-	f.set(gomsf.JobList, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.JobList, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{}, nil
 	})
-	f.set(gomsf.DbCurrentWorkspace, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbCurrentWorkspace, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"workspace": "default"}, nil
 	})
-	f.setList(gomsf.ModuleExploits, "modules")
-	f.setList(gomsf.ModuleAuxiliary, "modules")
-	f.setList(gomsf.ModulePost, "modules")
-	f.setList(gomsf.ModulePayloads, "modules")
-	f.setList(gomsf.ModuleEncoders, "modules")
-	f.setList(gomsf.ModuleNops, "modules")
-	f.setList(gomsf.ModuleEvasion, "modules")
-	f.set(gomsf.DbHosts, okList("hosts"))
-	f.set(gomsf.DbServices, okList("services"))
-	f.set(gomsf.DbCreds, okList("creds"))
-	f.set(gomsf.DbLoots, okList("loots"))
+	f.setList(msfrpc.ModuleExploits, "modules")
+	f.setList(msfrpc.ModuleAuxiliary, "modules")
+	f.setList(msfrpc.ModulePost, "modules")
+	f.setList(msfrpc.ModulePayloads, "modules")
+	f.setList(msfrpc.ModuleEncoders, "modules")
+	f.setList(msfrpc.ModuleNops, "modules")
+	f.setList(msfrpc.ModuleEvasion, "modules")
+	f.set(msfrpc.DbHosts, okList("hosts"))
+	f.set(msfrpc.DbServices, okList("services"))
+	f.set(msfrpc.DbCreds, okList("creds"))
+	f.set(msfrpc.DbLoots, okList("loots"))
 	var consoles int32
-	f.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		id := atomic.AddInt32(&consoles, 1)
 		return map[string]interface{}{"id": strconv.Itoa(int(id - 1))}, nil
 	})
-	f.set(gomsf.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"wrote": true}, nil
 	})
 	// quiet console stream unless a test scripts one; without a handler the
 	// console loop's errors would trip the monitor's reconnect logic
-	f.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
 	})
 	return f

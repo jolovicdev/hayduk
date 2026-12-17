@@ -11,14 +11,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
 func TestJobStopCommand(t *testing.T) {
 	fake := stdFake()
 	var stopped []string
-	fake.set(gomsf.JobStop, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.JobStop, func(args ...interface{}) (interface{}, error) {
 		stopped = append(stopped, args[0].(string))
 		return map[string]interface{}{"result": "success"}, nil
 	})
@@ -33,18 +33,18 @@ func TestJobStopCommand(t *testing.T) {
 
 func TestSessionRunMeterpreter(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.SessionList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionList, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"4": map[string]interface{}{"type": "meterpreter", "target_host": "10.0.0.5"},
 			"5": map[string]interface{}{"type": "shell", "target_host": "10.0.0.6"},
 		}, nil
 	})
 	var ran []string
-	fake.set(gomsf.SessionMeterpreterRunSingle, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionMeterpreterRunSingle, func(args ...interface{}) (interface{}, error) {
 		ran = append(ran, args[1].(string))
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	fake.set(gomsf.SessionMeterpreterRead, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionMeterpreterRead, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"data": "Computer: WS1\nOS: Windows 11\n"}, nil
 	})
 	e := connectedEngine(t, fake)
@@ -100,14 +100,19 @@ func scriptedConsole(fake *fakeRPC, chunks ...string) *consoleWrites {
 	var mu sync.Mutex
 	queue := append([]string(nil), chunks...)
 	writes := &consoleWrites{}
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"id": "7"}, nil
 	})
-	fake.set(gomsf.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
-		writes.add(args[1].(string))
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 1 && args[0] == "7" {
+			writes.add(args[1].(string))
+		}
 		return map[string]interface{}{"wrote": true}, nil
 	})
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 && args[0] != "7" {
+			return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		data := ""
@@ -136,7 +141,7 @@ func toolsEngine(t *testing.T, fake *fakeRPC) *Engine {
 // the arguments, so tests can assert what reached the daemon.
 func payloadExecuteFake(fake *fakeRPC, artifact string) *map[string]interface{} {
 	var opts map[string]interface{}
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		if args[0].(string) != "payload" {
 			return nil, fmt.Errorf("module.execute type %v, want payload", args[0])
 		}
@@ -217,18 +222,34 @@ func TestPayloadGenerateEmptyArtifactFails(t *testing.T) {
 	}
 }
 
+func TestPayloadGenerateCapsIterationsInOptions(t *testing.T) {
+	fake := stdFake()
+	payloadExecuteFake(fake, "SEVMTE8=")
+	e := toolsEngine(t, fake)
+	for _, body := range []string{
+		`{"payload":"linux/x64/meterpreter/reverse_tcp","format":"base64","options":{"Iterations":99}}`,
+		`{"payload":"linux/x64/meterpreter/reverse_tcp","format":"base64","options":{"Iterations":"99"}}`,
+		`{"payload":"linux/x64/meterpreter/reverse_tcp","format":"base64","options":{"Iterations":-1}}`,
+		`{"payload":"linux/x64/meterpreter/reverse_tcp","format":"base64","options":{"Iterations":"notanint"}}`,
+	} {
+		if _, eb := e.Exec(context.Background(), "", "payload.generate", json.RawMessage(body)); eb == nil || eb.Code != protocol.CodeBadParams {
+			t.Fatalf("expected bad_params for %s, got %+v", body, eb)
+		}
+	}
+}
+
 func TestDBWriteCommands(t *testing.T) {
 	fake := stdFake()
 	var reported, deleted, imported []map[string]interface{}
-	fake.set(gomsf.DbReportHost, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbReportHost, func(args ...interface{}) (interface{}, error) {
 		reported = append(reported, args[0].(map[string]interface{}))
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	fake.set(gomsf.DbDelHost, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbDelHost, func(args ...interface{}) (interface{}, error) {
 		deleted = append(deleted, args[0].(map[string]interface{}))
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	fake.set(gomsf.DbImportData, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbImportData, func(args ...interface{}) (interface{}, error) {
 		imported = append(imported, args[0].(map[string]interface{}))
 		return map[string]interface{}{"result": "success"}, nil
 	})
@@ -286,7 +307,7 @@ func TestCredAndServiceConsoleCommands(t *testing.T) {
 func TestServiceDeleteRefusesAcrossProtocols(t *testing.T) {
 	fake := stdFake()
 	writes := scriptedConsole(fake, "banner\nmsf > ", "Deleted 1 services\nmsf > ")
-	fake.set(gomsf.DbServices, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbServices, func(args ...interface{}) (interface{}, error) {
 		rows := []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "port": 53, "proto": "udp", "name": "domain"},
 			map[string]interface{}{"host": "10.0.0.5", "port": 53, "proto": "tcp", "name": "domain"},
@@ -346,7 +367,7 @@ func TestPayloadGeneratePassesOptionsVerbatim(t *testing.T) {
 func TestPayloadGenerateRejectsOptionNameInjection(t *testing.T) {
 	fake := stdFake()
 	var calls int32
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		atomic.AddInt32(&calls, 1)
 		return map[string]interface{}{"payload": "x"}, nil
 	})
@@ -374,7 +395,7 @@ func TestUtilityConsoleRejectsLineBreakInjection(t *testing.T) {
 	fake := stdFake()
 	writes := scriptedConsole(fake, "banner\nmsf > ")
 	var payCalls int32
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		atomic.AddInt32(&payCalls, 1)
 		return map[string]interface{}{"payload": "x"}, nil
 	})
@@ -433,7 +454,7 @@ func TestConsoleArgQuotesForMsfconsole(t *testing.T) {
 
 func TestLootDownloadReturnsStoredData(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.DbLoots, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbLoots, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"loots": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "ltype": "host.file", "name": "a.txt", "data": "/msf/loot/a.txt", "info": "i"},
 		}}, nil
@@ -455,13 +476,13 @@ func TestLootDownloadReturnsStoredData(t *testing.T) {
 
 func TestHandlerIsNotTrackedAsExploitRun(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.ModuleInfo, okModuleInfo())
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleInfo, okModuleInfo())
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"PAYLOAD": map[string]interface{}{"type": "string", "required": false, "desc": "p"},
 		}, nil
 	})
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"job_id": 0, "uuid": "h1"}, nil
 	})
 	e := connectedEngine(t, fake)
@@ -479,7 +500,7 @@ func TestHandlerIsNotTrackedAsExploitRun(t *testing.T) {
 
 func TestMultiAttachKeepsTranscripts(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.SessionList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionList, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"1": map[string]interface{}{"type": "meterpreter", "target_host": "10.0.0.5"},
 			"2": map[string]interface{}{"type": "meterpreter", "target_host": "10.0.0.6"},
@@ -493,11 +514,11 @@ func TestMultiAttachKeepsTranscripts(t *testing.T) {
 	if eb := e.attach("", "1"); eb != nil {
 		t.Fatal(eb)
 	}
-	e.sessionOutput(mon, gomsf.Event{SessionID: "1", Data: "one\n"})
+	e.sessionOutput(mon, msfrpc.Event{SessionID: "1", Data: "one\n"})
 	if eb := e.attach("", "2"); eb != nil {
 		t.Fatal(eb)
 	}
-	e.sessionOutput(mon, gomsf.Event{SessionID: "2", Data: "two\n"})
+	e.sessionOutput(mon, msfrpc.Event{SessionID: "2", Data: "two\n"})
 	if eb := e.attach("", "1"); eb != nil {
 		t.Fatal(eb)
 	}
@@ -518,7 +539,7 @@ func TestMultiAttachKeepsTranscripts(t *testing.T) {
 // paging must walk to it.
 func TestLootDownloadPagesPastTheDaemonCap(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.DbLoots, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbLoots, func(args ...interface{}) (interface{}, error) {
 		opts := args[0].(map[string]interface{})
 		limit, offset := 100, 0
 		if v, ok := opts["limit"].(int); ok {
@@ -552,5 +573,116 @@ func TestLootDownloadPagesPastTheDaemonCap(t *testing.T) {
 	}
 	if payload.Data != "/msf/loot/204" {
 		t.Fatalf("payload %+v", payload)
+	}
+}
+
+func TestConsoleArgMetacharactersAndLeadingDash(t *testing.T) {
+	for _, tc := range []struct{ in, want string }{
+		{"-d", "'-d'"},
+		{"a;b", "'a;b'"},
+		{"a$HOME", "'a$HOME'"},
+		{"a`id`", "'a`id`'"},
+		{"a|b", "'a|b'"},
+		{"a&b", "'a&b'"},
+		{"a*b", "'a*b'"},
+		{"a~b", "'a~b'"},
+		{"a!b", "'a!b'"},
+	} {
+		if got := consoleArg(tc.in); got != tc.want {
+			t.Errorf("consoleArg(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	if got := consoleOptionArg(""); got != "''" {
+		t.Errorf("consoleOptionArg(\"\") = %q, want ''", got)
+	}
+}
+
+func TestPayloadGenerateIterationsCap(t *testing.T) {
+	fake := stdFake()
+	payloadExecuteFake(fake, "x")
+	e := toolsEngine(t, fake)
+	if _, eb := e.Exec(context.Background(), "", protocol.MethodPayloadGenerate, json.RawMessage(
+		`{"payload":"linux/x64/meterpreter/reverse_tcp","format":"base64","iterations":51}`)); eb == nil || eb.Code != protocol.CodeBadParams {
+		t.Fatalf("expected bad_params for iterations=51, got %+v", eb)
+	}
+	if _, eb := e.Exec(context.Background(), "", protocol.MethodPayloadGenerate, json.RawMessage(
+		`{"payload":"linux/x64/meterpreter/reverse_tcp","format":"base64","iterations":-1}`)); eb == nil || eb.Code != protocol.CodeBadParams {
+		t.Fatalf("expected bad_params for iterations=-1, got %+v", eb)
+	}
+}
+
+func TestCredAndServiceHostPortValidation(t *testing.T) {
+	fake := stdFake()
+	e := toolsEngine(t, fake)
+	for _, tc := range []struct{ method, params string }{
+		{protocol.MethodServiceDelete, `{"host":"-evil","port":22}`},
+		{protocol.MethodServiceDelete, `{"host":"10.0.0.5","port":0}`},
+		{protocol.MethodServiceDelete, `{"host":"10.0.0.5","port":70000}`},
+		{protocol.MethodCredAdd, `{"host":"-evil","user":"a"}`},
+		{protocol.MethodCredAdd, `{"host":"10.0.0.5\nbad","user":"a"}`},
+		{protocol.MethodCredAdd, `{"host":"10.0.0.5","user":"a","port":70000}`},
+		{protocol.MethodCredDelete, `{"host":"-evil"}`},
+		{protocol.MethodCredDelete, `{"host":"10.0.0.5","port":-1}`},
+	} {
+		if _, eb := e.Exec(context.Background(), "", tc.method, json.RawMessage(tc.params)); eb == nil || eb.Code != protocol.CodeBadParams {
+			t.Errorf("%s %s: expected bad_params, got %+v", tc.method, tc.params, eb)
+		}
+	}
+}
+
+func TestUtilityConsoleResetsBannerAndWaitsAfterBusyAndCapsOutput(t *testing.T) {
+	fake := stdFake()
+	var mu sync.Mutex
+	step := 0
+	big := strings.Repeat("X", utilityOutputCap+4096)
+	reads := []map[string]interface{}{
+		{"data": "BANNER-MARKER\n", "prompt": "msf > ", "busy": false},
+		{"data": "", "prompt": "msf > ", "busy": false},
+		{"data": "part1 ", "prompt": "", "busy": true},
+		{"data": "part2 ", "prompt": "msf > ", "busy": false},
+		{"data": "", "prompt": "msf > ", "busy": false},
+		{"data": "part3", "prompt": "msf > ", "busy": false},
+		{"data": "", "prompt": "msf > ", "busy": false},
+		{"data": "", "prompt": "msf > ", "busy": false},
+	}
+	var nextID int
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		nextID++
+		if nextID > 2 {
+			return map[string]interface{}{"id": "9"}, nil
+		}
+		return map[string]interface{}{"id": fmt.Sprintf("%d", nextID)}, nil
+	})
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{"wrote": true}, nil
+	})
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(args) > 0 && args[0] == "9" && step < len(reads) {
+			r := reads[step]
+			step++
+			return r, nil
+		}
+		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
+	})
+	e := toolsEngine(t, fake)
+	out, err := e.lockedUtilityConsole(context.Background(), fake, []string{"status"})
+	if err != nil {
+		t.Fatalf("utilityConsole: %v", err)
+	}
+	if strings.Contains(out, "BANNER-MARKER") {
+		t.Fatalf("banner was not reset: %q", out)
+	}
+	if !strings.Contains(out, "part1") || !strings.Contains(out, "part2") || !strings.Contains(out, "part3") {
+		t.Fatalf("utilityConsole stopped too early after busy: %q", out)
+	}
+
+	var b strings.Builder
+	appendUtilityOutput(&b, big)
+	if b.Len() != utilityOutputCap {
+		t.Fatalf("output cap = %d, want %d", b.Len(), utilityOutputCap)
 	}
 }

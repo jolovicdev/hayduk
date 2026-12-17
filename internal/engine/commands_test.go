@@ -10,11 +10,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// gomsf calls through a nil RPCCaller and panics, so a command that loses its
+// msfrpc calls through a nil RPCCaller and panics, so a command that loses its
 // connection mid-flight must answer not_connected instead.
 func TestModuleExecuteAfterDisconnectIsAnErrorNotACrash(t *testing.T) {
 	e := connectedEngine(t, stdFake())
@@ -49,15 +49,15 @@ func TestCommandAfterDisconnectAnswersNotConnected(t *testing.T) {
 // the clear, and answers with the refresh error instead of swallowing it.
 func TestWorkspaceSetReportsRefreshFailureAndClearsState(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.DbSetWorkspace, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbSetWorkspace, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"hosts": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "address": "10.0.0.5", "os_name": "Linux"},
 		}}, nil
 	})
-	fake.set(gomsf.DbServices, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbServices, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"services": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "port": 22, "proto": "tcp", "name": "ssh"},
 		}}, nil
@@ -71,8 +71,8 @@ func TestWorkspaceSetReportsRefreshFailureAndClearsState(t *testing.T) {
 
 	// the switch lands on msf, then the refresh that should repopulate
 	// state dies on its first read
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
-		return nil, fmt.Errorf("%w: workspace table unreadable", gomsf.ErrRPC)
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
+		return nil, fmt.Errorf("%w: workspace table unreadable", msfrpc.ErrRPC)
 	})
 
 	_, eb := e.Exec(context.Background(), "dana", protocol.MethodWorkspaceSet, json.RawMessage(`{"name":"customer-a"}`))
@@ -130,13 +130,13 @@ func TestWorkspaceSetSerializesWithInFlightRefresh(t *testing.T) {
 	fake := stdFake()
 	var wsMu sync.Mutex
 	current := "default"
-	fake.set(gomsf.DbSetWorkspace, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbSetWorkspace, func(args ...interface{}) (interface{}, error) {
 		wsMu.Lock()
 		current = args[0].(string)
 		wsMu.Unlock()
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	fake.set(gomsf.DbCurrentWorkspace, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbCurrentWorkspace, func(args ...interface{}) (interface{}, error) {
 		wsMu.Lock()
 		defer wsMu.Unlock()
 		return map[string]interface{}{"workspace": current}, nil
@@ -148,7 +148,7 @@ func TestWorkspaceSetSerializesWithInFlightRefresh(t *testing.T) {
 	release := make(chan struct{})
 	var mu sync.Mutex
 	reads := 0
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		reads++
 		first := reads == 1
@@ -168,14 +168,15 @@ func TestWorkspaceSetSerializesWithInFlightRefresh(t *testing.T) {
 				map[string]interface{}{"host": "10.0.0.5", "address": "10.0.0.5", "os_name": "Linux"},
 			}}, nil
 		}
-		return nil, fmt.Errorf("%w: reload failed", gomsf.ErrRPC)
+		return nil, fmt.Errorf("%w: reload failed", msfrpc.ErrRPC)
 	})
 
 	e := connectedEngine(t, fake)
 	if st := e.State(); len(st.Hosts) != 1 {
 		t.Fatalf("setup: want 1 host before the switch, got %d", len(st.Hosts))
 	}
-	<-entered // the refresh loop's first sweep is parked inside its read
+	e.requestRefresh()
+	<-entered // the refresh sweep is parked inside its read
 
 	done := make(chan *protocol.ErrorBody, 1)
 	go func() {
@@ -213,7 +214,7 @@ func TestReattachPreservesTranscript(t *testing.T) {
 	if err := e.attach("", "1"); err != nil {
 		t.Fatal(err)
 	}
-	e.sessionOutput(nil, gomsf.Event{SessionID: "1", Data: "shared transcript\n"})
+	e.sessionOutput(nil, msfrpc.Event{SessionID: "1", Data: "shared transcript\n"})
 	sub := e.Subscribe()
 	defer sub.Stop()
 	if err := e.attach("", "1"); err != nil {
@@ -248,25 +249,25 @@ func TestWorkspaceSwitchWaitsForInFlightRefresh(t *testing.T) {
 	ws.Store("alpha")
 	setWorkspaceEntered := make(chan struct{})
 	var setOnce sync.Once
-	f.set(gomsf.DbSetWorkspace, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbSetWorkspace, func(args ...interface{}) (interface{}, error) {
 		ws.Store(args[0].(string))
 		setOnce.Do(func() { close(setWorkspaceEntered) })
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	f.set(gomsf.DbCurrentWorkspace, func(...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbCurrentWorkspace, func(...interface{}) (interface{}, error) {
 		return map[string]interface{}{"workspace": ws.Load().(string)}, nil
 	})
 	hostRead := make(chan struct{}, 1)
 	release := make(chan struct{})
 	var once sync.Once
-	f.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		once.Do(func() { hostRead <- struct{}{} })
 		<-release
 		return map[string]interface{}{"hosts": []interface{}{
 			map[string]interface{}{"address": args[0].(map[string]interface{})["workspace"].(string) + "-host"},
 		}}, nil
 	})
-	f.set(gomsf.DbServices, func(args ...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbServices, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"services": []interface{}{
 			map[string]interface{}{"host": args[0].(map[string]interface{})["workspace"].(string) + "-host", "port": 80},
 		}}, nil
@@ -309,11 +310,11 @@ func TestWorkspaceSwitchWaitsForInFlightRefresh(t *testing.T) {
 func TestWorkspaceAddAndDelete(t *testing.T) {
 	fake := stdFake()
 	var added, removed []string
-	fake.set(gomsf.DbAddWorkspace, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbAddWorkspace, func(args ...interface{}) (interface{}, error) {
 		added = append(added, args[0].(string))
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	fake.set(gomsf.DbDelWorkspace, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbDelWorkspace, func(args ...interface{}) (interface{}, error) {
 		removed = append(removed, args[0].(string))
 		return map[string]interface{}{"result": "success"}, nil
 	})
@@ -358,10 +359,46 @@ func TestModuleCheckCommandAndParser(t *testing.T) {
 	}
 
 	fake := stdFake()
-	writes := scriptedConsole(fake,
-		"banner\nmsf > ", "", "",
-		"[+] 10.0.0.5:445 - The target is vulnerable.\nmsf > ",
+	var (
+		cMu     sync.Mutex
+		nextID  int
+		utilIDs = map[string]bool{}
+		checked bool
+		writes  = &consoleWrites{}
 	)
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+		cMu.Lock()
+		defer cMu.Unlock()
+		nextID++
+		id := fmt.Sprintf("%d", nextID)
+		if nextID > 2 {
+			utilIDs[id] = true
+		}
+		return map[string]interface{}{"id": id}, nil
+	})
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+		line := args[1].(string)
+		writes.add(line)
+		if strings.TrimSpace(line) == "check" {
+			cMu.Lock()
+			checked = true
+			cMu.Unlock()
+		}
+		return map[string]interface{}{"wrote": true}, nil
+	})
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		cMu.Lock()
+		defer cMu.Unlock()
+		if len(args) > 0 && utilIDs[args[0].(string)] && checked {
+			checked = false
+			return map[string]interface{}{
+				"data":   "[+] 10.0.0.5:445 - The target is vulnerable.\n",
+				"prompt": "msf > ",
+				"busy":   false,
+			}, nil
+		}
+		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
+	})
 	e := toolsEngine(t, fake)
 	raw, eb := e.Exec(context.Background(), "alice", protocol.MethodModuleCheck, json.RawMessage(
 		`{"type":"exploit","name":"windows/smb/ms17_010_eternalblue","options":{"RHOSTS":"10.0.0.5","RPORT":445}}`))
@@ -388,17 +425,17 @@ func TestModuleCheckCommandAndParser(t *testing.T) {
 func TestModuleMetadataCacheAvoidsDuplicateRPCsAndClearsOnDisconnect(t *testing.T) {
 	fake := stdFake()
 	var infoCalls, optCalls, payCalls int32
-	fake.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
 		atomic.AddInt32(&infoCalls, 1)
 		return map[string]interface{}{"name": "Test", "rank": "excellent"}, nil
 	})
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		atomic.AddInt32(&optCalls, 1)
 		return map[string]interface{}{
 			"RHOSTS": map[string]interface{}{"type": "addressrange", "required": true, "desc": "targets"},
 		}, nil
 	})
-	fake.set(gomsf.ModuleCompatiblePayloads, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleCompatiblePayloads, func(args ...interface{}) (interface{}, error) {
 		atomic.AddInt32(&payCalls, 1)
 		return map[string]interface{}{"payloads": []interface{}{"generic/shell_reverse_tcp"}}, nil
 	})
@@ -432,7 +469,7 @@ func TestModuleMetadataInflightClearedOnReconnect(t *testing.T) {
 	started := make(chan struct{}, 1)
 	releaseFirst := make(chan struct{})
 	var calls int32
-	fake.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
 		n := atomic.AddInt32(&calls, 1)
 		if n == 1 {
 			started <- struct{}{}
@@ -441,7 +478,7 @@ func TestModuleMetadataInflightClearedOnReconnect(t *testing.T) {
 		}
 		return map[string]interface{}{"name": "Fresh", "rank": "excellent"}, nil
 	})
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{}, nil
 	})
 

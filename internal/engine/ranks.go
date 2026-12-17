@@ -1,36 +1,43 @@
 package engine
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"maps"
+	"slices"
 	"sync"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// module.info is the only rank source and it answers one module at a time,
-// so the whole catalogue is crawled in the background: paced workers after
-// connect completes, results shipped in batches, cache kept across
-// reconnects so a second connect only fills the gaps.
-
 const (
-	rankWorkers   = 4
-	rankPace      = 20 * time.Millisecond
-	rankFlushSize = 250
+	rankWorkers    = 4
+	rankPace       = 20 * time.Millisecond
+	rankFlushSize  = 250
+	rankRPCTimeout = 10 * time.Second
 )
 
 type rankTarget struct {
 	name    string
-	modType gomsf.ModuleType
+	modType msfrpc.ModuleType
 }
 
-// rankKey namespaces a rank-cache entry by module type: the exploit and
-// auxiliary catalogs can contain the same relative refname, and the bare
-// name would collapse both into one entry.
-func rankKey(modType gomsf.ModuleType, name string) string {
+// rankKey namespaces entries by type because exploit and auxiliary catalogs can share refnames.
+func rankKey(modType msfrpc.ModuleType, name string) string {
 	return string(modType) + "/" + name
+}
+
+func rankTypeOrder(modType msfrpc.ModuleType) int {
+	switch modType {
+	case msfrpc.ExploitModuleType:
+		return 0
+	case msfrpc.AuxiliaryModuleType:
+		return 1
+	default:
+		return 2
+	}
 }
 
 func (e *Engine) rankTargets() []rankTarget {
@@ -40,33 +47,29 @@ func (e *Engine) rankTargets() []rankTarget {
 		return nil
 	}
 	targets := make([]rankTarget, 0, len(e.modules.Exploits)+len(e.modules.Auxiliary)+len(e.modules.Post))
-	for _, n := range e.modules.Exploits {
-		targets = append(targets, rankTarget{name: n, modType: gomsf.ExploitModuleType})
+	add := func(list []string, typ msfrpc.ModuleType) {
+		for _, n := range list {
+			targets = append(targets, rankTarget{name: n, modType: typ})
+		}
 	}
-	for _, n := range e.modules.Auxiliary {
-		targets = append(targets, rankTarget{name: n, modType: gomsf.AuxiliaryModuleType})
-	}
-	for _, n := range e.modules.Post {
-		targets = append(targets, rankTarget{name: n, modType: gomsf.PostModuleType})
-	}
-	sort.Slice(targets, func(i, j int) bool { return targets[i].name < targets[j].name })
+	add(e.modules.Exploits, msfrpc.ExploitModuleType)
+	add(e.modules.Auxiliary, msfrpc.AuxiliaryModuleType)
+	add(e.modules.Post, msfrpc.PostModuleType)
+	slices.SortFunc(targets, func(a, b rankTarget) int {
+		return cmp.Or(cmp.Compare(rankTypeOrder(a.modType), rankTypeOrder(b.modType)), cmp.Compare(a.name, b.name))
+	})
 	return targets
 }
 
-func (e *Engine) rankPrefetch(ctx context.Context, rpc gomsf.RPCCaller) {
-	// snapshot the cached keys: the live map keeps mutating under flush,
-	// and reading it here without the lock would race
-	cached := make(map[string]bool)
+func (e *Engine) rankPrefetch(ctx context.Context, rpc msfrpc.RPCCaller) {
 	e.mu.Lock()
 	gen := e.gen
-	for key := range e.moduleRanks {
-		cached[key] = true
-	}
+	cached := maps.Clone(e.moduleRanks)
 	e.mu.Unlock()
 
 	var (
-		mu    sync.Mutex
-		batch = map[string]string{}
+		mu, saveMu sync.Mutex
+		batch      = map[string]string{}
 	)
 	flush := func() {
 		mu.Lock()
@@ -77,27 +80,25 @@ func (e *Engine) rankPrefetch(ctx context.Context, rpc gomsf.RPCCaller) {
 		out := batch
 		batch = map[string]string{}
 		mu.Unlock()
+
+		saveMu.Lock()
+		defer saveMu.Unlock()
+
 		e.mu.Lock()
-		if e.gen != gen {
-			// the link this crawl belongs to was torn down or replaced;
-			// committing would clobber the newer connection's cache
+		if e.gen != gen || e.rpc == nil {
 			e.mu.Unlock()
 			return
 		}
 		if e.moduleRanks == nil {
 			e.moduleRanks = make(map[string]string, len(cached)+len(out))
 		}
-		for k, v := range out {
-			e.moduleRanks[k] = v
-		}
+		maps.Copy(e.moduleRanks, out)
 		e.bus.send(protocol.ModuleRanksUpdate(out))
 		var snapshot map[string]string
 		if e.cfg.Store != nil {
-			snapshot = copyMap(e.moduleRanks)
+			snapshot = maps.Clone(e.moduleRanks)
 		}
 		e.mu.Unlock()
-		// The crawl runs in the background; a quick atomic snapshot keeps
-		// the next connection from re-reading thousands of modules.
 		if snapshot != nil {
 			_ = e.cfg.Store.SaveRanks(snapshot)
 		}
@@ -105,7 +106,7 @@ func (e *Engine) rankPrefetch(ctx context.Context, rpc gomsf.RPCCaller) {
 
 	work := make(chan rankTarget)
 	var wg sync.WaitGroup
-	for i := 0; i < rankWorkers; i++ {
+	for range rankWorkers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -113,9 +114,11 @@ func (e *Engine) rankPrefetch(ctx context.Context, rpc gomsf.RPCCaller) {
 				if ctx.Err() != nil {
 					return
 				}
-				info, err := gomsf.NewModuleManager(rpc).Info(ctx, t.modType, t.name)
+				infoCtx, cancel := context.WithTimeout(ctx, rankRPCTimeout)
+				info, err := msfrpc.GetModuleInfo(infoCtx, rpc, t.modType, t.name)
+				cancel()
 				if err != nil {
-					continue // uncached; a later connect retries
+					continue
 				}
 				mu.Lock()
 				batch[rankKey(t.modType, t.name)] = info.Rank
@@ -124,25 +127,21 @@ func (e *Engine) rankPrefetch(ctx context.Context, rpc gomsf.RPCCaller) {
 				if full {
 					flush()
 				}
-				select {
-				case <-ctx.Done():
+				if !sleepCtx(ctx, rankPace) {
 					return
-				case <-time.After(rankPace):
 				}
 			}
 		}()
 	}
 
+dispatch:
 	for _, t := range e.rankTargets() {
-		if ctx.Err() != nil {
-			break
-		}
-		if cached[rankKey(t.modType, t.name)] {
+		if _, ok := cached[rankKey(t.modType, t.name)]; ok {
 			continue
 		}
 		select {
 		case <-ctx.Done():
-			break
+			break dispatch
 		case work <- t:
 		}
 	}

@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -23,7 +26,7 @@ func TestWebDeliveryCapturesModuleCommand(t *testing.T) {
 	)
 	e := toolsEngine(t, fake)
 	raw, eb := e.Exec(context.Background(), "alice", protocol.MethodWebDelivery, json.RawMessage(
-		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444,"srvPort":8080}`))
+		`{"payload":"python/meterpreter/reverse_tcp","target":" PYTHON ","lhost":"127.0.0.1","lport":4444,"srvPort":8080}`))
 	if eb != nil {
 		t.Fatalf("web.delivery: %+v", eb)
 	}
@@ -107,13 +110,21 @@ func TestWebDeliveryRejectsBadParamsAndEmptyOutput(t *testing.T) {
 		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"","lport":4444}`,
 		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":0}`,
 		`{"payload":"bad payload","target":"python","lhost":"127.0.0.1","lport":4444}`,
+		`{"payload":"python;id","target":"python","lhost":"127.0.0.1","lport":4444}`,
+		`{"payload":"python/Meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444}`,
+		`{"payload":"single","target":"python","lhost":"127.0.0.1","lport":4444}`,
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1;id","lport":4444}`,
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"-bad","lport":4444}`,
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"fe80::1%eth0","lport":4444}`,
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444,"srvHost":"10.0.0.1;id"}`,
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444,"srvHost":"fe80::1%eth0"}`,
 	} {
 		if _, eb := e.Exec(context.Background(), "", protocol.MethodWebDelivery, json.RawMessage(params)); eb == nil {
 			t.Fatalf("accepted %s", params)
 		}
 	}
 
-	scriptedConsole(fake, "banner\nmsf > ", "PAYLOAD => windows/meterpreter/reverse_tcp\n[-] Exploit failed: payload is not compatible\nmsf > ")
+	scriptedConsole(fake, "banner\nmsf > ", "", "PAYLOAD => windows/meterpreter/reverse_tcp\n[-] Exploit failed: payload is not compatible\nmsf > ")
 	_, eb := e.Exec(context.Background(), "", protocol.MethodWebDelivery, json.RawMessage(
 		`{"payload":"windows/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444}`))
 	if eb == nil || eb.Code != protocol.CodeInternal || !strings.Contains(eb.Message, "payload is not compatible") {
@@ -151,5 +162,138 @@ func TestWebDeliveryWaitsForAsyncJobBanner(t *testing.T) {
 	}
 	if payload.JobID != 5 || payload.URL != "http://10.0.0.1:8080/abc123" || !strings.HasPrefix(payload.Command, "wget -qO ") {
 		t.Fatalf("payload %+v", payload)
+	}
+}
+
+func TestWebDeliverySkipsStatusLinesAndRequiresJobIDToSettle(t *testing.T) {
+	noJob := "[*] Run the following command on the target machine:\npython -c 'x'\n"
+	if webDeliverySettled(noJob) {
+		t.Fatal("must not settle before background job id is printed")
+	}
+	statusOnly := "[*] Exploit running as background job 0.\n[*] Run the following command on the target machine:\n[*] still starting\n[+] almost\n"
+	if webDeliverySettled(statusOnly) {
+		t.Fatal("must not settle on status lines alone")
+	}
+	if got := webDeliveryCommand(statusOnly + "python -c 'real'\n"); got != "python -c 'real'" {
+		t.Fatalf("webDeliveryCommand = %q, want real command", got)
+	}
+}
+
+func TestWebDeliveryRegistersJobZeroAndStopsFailedJob(t *testing.T) {
+	fake := stdFake()
+	var (
+		mu      sync.Mutex
+		stopped []string
+	)
+	fake.set(msfrpc.JobStop, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 {
+			mu.Lock()
+			stopped = append(stopped, args[0].(string))
+			mu.Unlock()
+		}
+		return map[string]interface{}{"result": "success"}, nil
+	})
+	// Job 0 succeeds and is registered as listener "0".
+	scriptedConsole(fake,
+		"banner\nmsf > ",
+		"", "", "", "", "", "", "", "", "",
+		"[*] Exploit running as background job 0.\n"+
+			"[*] Run the following command on the target machine:\n"+
+			"python -c 'ok'\n",
+	)
+	e := toolsEngine(t, fake)
+	raw, eb := e.Exec(context.Background(), "alice", protocol.MethodWebDelivery, json.RawMessage(
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"tun0","lport":4444}`))
+	if eb != nil {
+		t.Fatalf("web.delivery job 0: %+v", eb)
+	}
+	var payload protocol.WebDeliveryPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.JobID != 0 {
+		t.Fatalf("jobID = %d, want 0", payload.JobID)
+	}
+	foundZero := false
+	for _, l := range e.State().Listeners {
+		if l != nil && l.JobID == "0" {
+			foundZero = true
+			break
+		}
+	}
+	if !foundZero {
+		t.Fatalf("job 0 must be registered in listener registry: %+v", e.State().Listeners)
+	}
+
+	// If a job starts and then emits an error line, JobManager.Stop is called.
+	scriptedConsole(fake,
+		"banner\nmsf > ",
+		"",
+		"[*] Exploit running as background job 9.\n[-] Handler failed to bind\n",
+	)
+	_, eb = e.Exec(context.Background(), "alice", protocol.MethodWebDelivery, json.RawMessage(
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444}`))
+	if eb == nil {
+		t.Fatal("expected error when output contains [-]")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stopped) != 1 || stopped[0] != "9" {
+		t.Fatalf("stopped jobs = %v, want [9]", stopped)
+	}
+}
+
+func TestWebDeliveryCanceledContextStopsStartedJob(t *testing.T) {
+	fake := stdFake()
+	var (
+		mu      sync.Mutex
+		stopped []string
+	)
+	fake.set(msfrpc.JobStop, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 {
+			mu.Lock()
+			stopped = append(stopped, args[0].(string))
+			mu.Unlock()
+		}
+		return map[string]interface{}{"result": "success"}, nil
+	})
+	e := toolsEngine(t, fake)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var sawExploit sync.Once
+	var emittedJob sync.Once
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{"id": "7"}, nil
+	})
+	var exploitWritten atomic.Bool
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 1 && args[0] == "7" && strings.Contains(args[1].(string), "exploit -j") {
+			sawExploit.Do(func() { exploitWritten.Store(true) })
+		}
+		return map[string]interface{}{"wrote": true}, nil
+	})
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 && args[0] == "7" && exploitWritten.Load() {
+			var out string
+			emittedJob.Do(func() {
+				out = "[*] Exploit running as background job 12.\n"
+			})
+			if out != "" {
+				return map[string]interface{}{"data": out, "prompt": "msf > ", "busy": false}, nil
+			}
+			cancel()
+		}
+		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
+	})
+
+	_, eb := e.Exec(ctx, "alice", protocol.MethodWebDelivery, json.RawMessage(
+		`{"payload":"python/meterpreter/reverse_tcp","target":"python","lhost":"127.0.0.1","lport":4444}`))
+	if eb == nil || !strings.Contains(eb.Message, "canceled") {
+		t.Fatalf("expected canceled error on canceled ctx, got %+v", eb)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stopped) != 1 || stopped[0] != "12" {
+		t.Fatalf("canceled web.delivery leaked job 12; stopped = %v", stopped)
 	}
 }

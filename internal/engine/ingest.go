@@ -2,119 +2,93 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// ingest drains the EventMonitor channel into engine state. It exits when the
-// monitor's channel closes (runCtx cancelled). Events from a superseded
-// monitor are dropped: its buffered errors must not trip the reconnect logic
-// of the monitor that replaced it, and its buffered session events must not
-// touch the replacement link's reused session IDs.
-func (e *Engine) ingest(m *gomsf.EventMonitor, ch <-chan gomsf.Event) {
+func (e *Engine) ingest(m *msfrpc.EventMonitor, ch <-chan msfrpc.Event) {
 	for ev := range ch {
 		switch ev.Type {
-		case gomsf.EventSessionOpened:
+		case msfrpc.EventSessionOpened:
 			e.sessionOpened(m, ev)
-		case gomsf.EventSessionClosed:
+		case msfrpc.EventSessionClosed:
 			e.sessionClosed(m, ev)
-		case gomsf.EventSessionOutput:
+		case msfrpc.EventSessionOutput:
 			e.sessionOutput(m, ev)
-		case gomsf.EventJobStarted:
+		case msfrpc.EventJobStarted:
 			e.jobChanged(m, ev.Job.ID, ev.Job.Name, true)
-		case gomsf.EventJobStopped:
+		case msfrpc.EventJobStopped:
 			e.jobChanged(m, ev.Job.ID, ev.Job.Name, false)
-		case gomsf.EventError:
+		case msfrpc.EventError:
 			e.monitorError(m, ev.Err)
 		}
 	}
 }
 
-func (e *Engine) sessionOpened(m *gomsf.EventMonitor, ev gomsf.Event) {
-	e.mu.Lock()
-	if m != e.monitor {
-		e.mu.Unlock()
-		return
-	}
-	if _, exists := e.sessions[ev.SessionID]; exists {
-		e.mu.Unlock()
-		return
-	}
-	// a session the monitor reports new belongs to the campaign that
-	// opened it; later workspace switches must not re-attribute it.
-	// Sessions seeded by bootstrap (existing at connect) never take this
-	// path, so they keep their original - or no - attribution.
-	st := sessionState(ev.SessionID, ev.Session, e.conn.Workspace)
+func (e *Engine) setSessionTagLocked(sid string, tag sessionTag) {
 	if e.sessionTags == nil {
 		e.sessionTags = make(map[string]sessionTag)
 	}
+	e.sessionTags[sid] = tag
+}
+
+func (e *Engine) sessionOpened(m *msfrpc.EventMonitor, ev msfrpc.Event) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m != e.monitor {
+		return
+	}
+	if _, exists := e.sessions[ev.SessionID]; exists {
+		return
+	}
+	st := sessionState(ev.SessionID, ev.Session, e.conn.Workspace)
 	exploitUUID := ""
 	if ev.Session != nil {
 		exploitUUID = ev.Session.ExploitUUID
 	}
-	// the launch that produced this session names the operator who gets
-	// the credit in the shared event log
-	operator := e.markExploitSessionLocked(st.ViaExploit, exploitUUID)
+	operator := e.markExploitSessionWithIDLocked(ev.SessionID, st.ViaExploit, exploitUUID)
 	st.OpenedBy = operator
-	e.sessionTags[ev.SessionID] = sessionTag{workspace: st.Workspace, uuid: st.UUID, operator: operator}
+	e.setSessionTagLocked(ev.SessionID, sessionTag{workspace: st.Workspace, uuid: st.UUID, operator: operator})
 	e.sessions[ev.SessionID] = st
-	sessions := copyMap(e.sessions)
-	host := hostLabel(st.TargetHost)
 	e.logfOp(operator, protocol.LevelSuccess, "session %s opened (%s) on %s via %s",
-		ev.SessionID, st.Type, host, st.ViaExploit)
-	e.bus.send(protocol.SessionsUpdate(sessions))
-	e.mu.Unlock()
+		ev.SessionID, st.Type, hostLabel(st.TargetHost), st.ViaExploit)
+	e.bus.send(protocol.SessionsUpdate(copyMap(e.sessions)))
 }
 
-// sessionState maps a daemon session to engine state; ws is the workspace
-// the session was opened under, empty when unknown.
-func sessionState(id string, s *gomsf.Session, ws string) *protocol.SessionState {
-	st := &protocol.SessionState{
-		ID:        id,
-		OpenedAt:  time.Now().UTC(),
-		Workspace: ws,
+func sessionState(id string, s *msfrpc.Session, ws string) *protocol.SessionState {
+	st := &protocol.SessionState{ID: id, OpenedAt: time.Now().UTC(), Workspace: ws}
+	if s == nil {
+		return st
 	}
-	if s != nil {
-		st.Type = s.Type
-		st.TunnelPeer = s.TunnelPeer
-		st.ViaExploit = s.ViaExploit
-		st.ViaPayload = s.ViaPayload
-		st.Info = s.Info
-		st.Username = daemonSessionUsername(s)
-		st.TargetHost = cleanSessionHost(s.TargetHost)
-		st.SessionHost = cleanSessionHost(s.SessionHost)
-		st.UUID = s.UUID
-		if st.TargetHost == "" {
-			st.TargetHost = sessionTargetHost(s)
-		}
+	st.Type, st.TunnelPeer = s.Type, s.TunnelPeer
+	st.ViaExploit, st.ViaPayload = s.ViaExploit, s.ViaPayload
+	st.Info, st.Username, st.UUID = s.Info, daemonSessionUsername(s), s.UUID
+	st.TargetHost, st.SessionHost = cleanSessionHost(s.TargetHost), cleanSessionHost(s.SessionHost)
+	if st.TargetHost == "" {
+		st.TargetHost = sessionTargetHost(s)
 	}
 	return st
 }
 
-func (e *Engine) sessionClosed(m *gomsf.EventMonitor, ev gomsf.Event) {
+func (e *Engine) sessionClosed(m *msfrpc.EventMonitor, ev msfrpc.Event) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if m != e.monitor {
-		e.mu.Unlock()
 		return
 	}
 	if _, exists := e.sessions[ev.SessionID]; !exists {
-		e.mu.Unlock()
 		return
 	}
 	e.removeSessionLocked(ev.SessionID)
-	sessions := copyMap(e.sessions)
 	e.logf(protocol.LevelWarn, "session %s closed", ev.SessionID)
 	e.dropSessionViewsLocked(ev.SessionID)
-	e.bus.send(protocol.SessionsUpdate(sessions))
-	e.mu.Unlock()
+	e.bus.send(protocol.SessionsUpdate(copyMap(e.sessions)))
 }
 
-// dropSessionViewsLocked forgets a dead session in every operator's view:
-// attachments go, and each operator whose active console it was hears their
-// own interact clear. Callers hold e.mu.
 func (e *Engine) dropSessionViewsLocked(sid string) {
 	delete(e.interactBufs, sid)
 	for op, sids := range e.attached {
@@ -127,33 +101,28 @@ func (e *Engine) dropSessionViewsLocked(sid string) {
 			e.bus.send(protocol.InteractUpdate(op, &protocol.InteractState{}))
 		}
 	}
+	e.syncSessionWatchLocked(e.monitor, sid)
 }
 
-// reconcileSessions drops sessions the daemon no longer lists. The monitor
-// reports closes only for sessions it observed itself, so a session seeded
-// by bootstrap that dies before the monitor's first poll would stay visible
-// forever. Additions stay the monitor's job: its open events carry
-// attribution.
 func (e *Engine) reconcileSessions(ctx context.Context) {
 	rpc := e.connectedRPC()
 	if rpc == nil {
 		return
 	}
-	// a session opened after this instant may be absent from the snapshot
-	// legitimately and is left alone this round
 	snapshotAt := time.Now()
-	live, err := gomsf.NewSessionManager(rpc).List(ctx)
+	live, err := msfrpc.ListSessions(ctx, rpc)
 	if err != nil {
 		return
 	}
 	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.rpc != rpc {
-		e.mu.Unlock()
 		return
 	}
+	e.errStreak = 0
 	changed := false
 	for sid, st := range e.sessions {
-		daemonSession, listed := live[sid]
+		ds, listed := live[sid]
 		if !listed {
 			if !st.OpenedAt.After(snapshotAt) {
 				e.removeSessionLocked(sid)
@@ -163,86 +132,86 @@ func (e *Engine) reconcileSessions(ctx context.Context) {
 			}
 			continue
 		}
-		// The first open event can arrive before session.list has the
-		// username/host; enrich the row as the daemon fills those fields in.
-		// Replace the pointer rather than mutating it: broadcasts already
-		// queued for browsers share the old value.
 		next := *st
-		if enrichSessionState(&next, daemonSession) {
-			e.sessions[sid] = &next
-			changed = true
+		if !enrichSessionState(&next, ds) {
+			continue
 		}
+		e.sessions[sid] = &next
+		if next.UUID != "" {
+			if tag := e.sessionTags[sid]; tag.uuid == "" {
+				tag.uuid = next.UUID
+				if tag.workspace == "" {
+					tag.workspace = next.Workspace
+				}
+				if tag.operator == "" {
+					tag.operator = next.OpenedBy
+				}
+				e.setSessionTagLocked(sid, tag)
+			}
+		}
+		changed = true
 	}
 	if changed {
 		e.bus.send(protocol.SessionsUpdate(copyMap(e.sessions)))
 	}
-	e.mu.Unlock()
 }
 
-// removeSessionLocked drops a session and its attribution. Callers hold e.mu.
 func (e *Engine) removeSessionLocked(sid string) {
 	delete(e.sessions, sid)
 	delete(e.sessionTags, sid)
 }
 
-func (e *Engine) sessionOutput(m *gomsf.EventMonitor, ev gomsf.Event) {
+func (e *Engine) sessionOutput(m *msfrpc.EventMonitor, ev msfrpc.Event) {
 	e.mu.Lock()
-	if m != e.monitor {
-		e.mu.Unlock()
+	defer e.mu.Unlock()
+	if m != e.monitor || e.toolBusy[ev.SessionID] {
 		return
 	}
 	if _, attached := e.interactBufs[ev.SessionID]; !attached {
-		e.mu.Unlock()
 		return
 	}
-	data := cleanOutput(ev.Data)
-	if data == "" {
-		e.mu.Unlock()
-		return
+	if data := cleanOutput(ev.Data); data != "" {
+		e.interactBufs[ev.SessionID] = appendCapped(e.interactBufs[ev.SessionID], []byte(data))
+		e.bus.send(protocol.SessionOutputMsg{Type: protocol.KindSessionOutput, SID: ev.SessionID, Data: data})
 	}
-	e.interactBufs[ev.SessionID] = appendCapped(e.interactBufs[ev.SessionID], []byte(data))
-	e.bus.send(protocol.SessionOutputMsg{Type: protocol.KindSessionOutput, SID: ev.SessionID, Data: data})
-	e.mu.Unlock()
 }
 
-func (e *Engine) jobChanged(m *gomsf.EventMonitor, id, name string, started bool) {
+func (e *Engine) jobChanged(m *msfrpc.EventMonitor, id, name string, started bool) {
 	e.mu.Lock()
 	if m != e.monitor {
 		e.mu.Unlock()
 		return
 	}
-	var listenerPersist []*protocol.ListenerState
+	var listenerPersist listenerSnap
 	listenersChanged := false
 	if started {
+		if _, exists := e.jobs[id]; exists {
+			e.mu.Unlock()
+			return
+		}
 		e.jobs[id] = &protocol.JobState{ID: id, Name: name, StartedAt: time.Now().UTC()}
+		e.logf(protocol.LevelInfo, "job %s started (%s)", id, name)
 	} else {
 		delete(e.jobs, id)
 		e.finishExploitJobLocked(id)
 		listenersChanged, listenerPersist = e.removeListenerLocked(id)
-	}
-	jobs := copyMap(e.jobs)
-	if started {
-		e.logf(protocol.LevelInfo, "job %s started (%s)", id, name)
-	} else {
 		e.logf(protocol.LevelInfo, "job %s stopped", id)
 	}
-	e.bus.send(protocol.JobsUpdate(jobs))
+	e.bus.send(protocol.JobsUpdate(copyMap(e.jobs)))
 	if listenersChanged {
 		e.bus.send(protocol.ListenersUpdate(deepSlice(e.listeners)))
 	}
 	e.mu.Unlock()
-	if listenerPersist != nil {
-		_ = e.cfg.Store.SaveListeners(listenerPersist)
-	}
-	// autoroute only lives to change the route table; when it finishes the
-	// table changed, so the poller should look now rather than next interval
+	e.saveListeners(listenerPersist)
 	if !started && strings.Contains(name, "manage/autoroute") {
 		e.kickRoutePoll()
 	}
 }
 
-func (e *Engine) monitorError(m *gomsf.EventMonitor, err error) {
-	if err == nil {
+const monitorErrLogCooldown = 30 * time.Second
+
+func (e *Engine) monitorError(m *msfrpc.EventMonitor, err error) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, msfrpc.ErrSessionNotFound) {
 		return
 	}
 	e.mu.Lock()
@@ -251,11 +220,13 @@ func (e *Engine) monitorError(m *gomsf.EventMonitor, err error) {
 		return
 	}
 	e.errStreak++
-	streak := e.errStreak
-	if streak == 1 { // log once per streak, not per poll
+	msg := err.Error()
+	now := time.Now()
+	if e.errStreak == 1 && (msg != e.lastErrText || now.Sub(e.lastErrAt) >= monitorErrLogCooldown) {
+		e.lastErrText, e.lastErrAt = msg, now
 		e.logf(protocol.LevelWarn, "rpc error: %v", err)
 	}
-	reconnect := streak >= errStreakLimit && e.rpc != nil && e.conn.Status == "connected"
+	reconnect := e.errStreak >= errStreakLimit && e.rpc != nil && e.conn.Status == "connected"
 	e.mu.Unlock()
 	if reconnect {
 		go e.reconnect()

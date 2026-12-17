@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -92,29 +92,29 @@ const testWS = "hayduk-integration"
 
 // seedTestWorkspace fills a fresh workspace with 105 hosts and services:
 // one row past the daemon's 100-row default read limit.
-func seedTestWorkspace(t *testing.T) *gomsf.Client {
+func seedTestWorkspace(t *testing.T) *msfrpc.Client {
 	t.Helper()
 	p := integrationEnv(t)
-	rpc, err := gomsf.NewClient(p.Password,
-		gomsf.WithHost(p.Host), gomsf.WithPort(p.Port),
-		gomsf.WithSSL(p.SSL), gomsf.WithUsername(p.Username))
+	rpc, err := msfrpc.NewClient(context.Background(), p.Password,
+		msfrpc.WithHost(p.Host), msfrpc.WithPort(p.Port),
+		msfrpc.WithSSL(p.SSL), msfrpc.WithUsername(p.Username))
 	if err != nil {
 		t.Fatalf("seed client login: %v", err)
 	}
 	ctx := context.Background()
-	_, _ = rpc.Call(ctx, gomsf.DbSetWorkspace, "default")
-	_, _ = rpc.Call(ctx, gomsf.DbDelWorkspace, testWS)
-	if _, err := rpc.Call(ctx, gomsf.DbAddWorkspace, testWS); err != nil {
+	_, _ = rpc.Call(ctx, msfrpc.DbSetWorkspace, "default")
+	_, _ = rpc.Call(ctx, msfrpc.DbDelWorkspace, testWS)
+	if _, err := rpc.Call(ctx, msfrpc.DbAddWorkspace, testWS); err != nil {
 		t.Fatalf("add workspace: %v", err)
 	}
 	for i := 1; i <= 105; i++ {
 		addr := fmt.Sprintf("192.0.2.%d", i)
-		if _, err := rpc.Call(ctx, gomsf.DbReportHost, map[string]interface{}{
+		if _, err := rpc.Call(ctx, msfrpc.DbReportHost, map[string]interface{}{
 			"workspace": testWS, "host": addr, "os_name": "integration",
 		}); err != nil {
 			t.Fatalf("report_host %s: %v", addr, err)
 		}
-		if _, err := rpc.Call(ctx, gomsf.DbReportService, map[string]interface{}{
+		if _, err := rpc.Call(ctx, msfrpc.DbReportService, map[string]interface{}{
 			"workspace": testWS, "host": addr, "port": 2222, "proto": "tcp", "name": "ssh",
 		}); err != nil {
 			t.Fatalf("report_service %s: %v", addr, err)
@@ -123,10 +123,10 @@ func seedTestWorkspace(t *testing.T) *gomsf.Client {
 	return rpc
 }
 
-func dropTestWorkspace(rpc *gomsf.Client) {
+func dropTestWorkspace(rpc *msfrpc.Client) {
 	ctx := context.Background()
-	_, _ = rpc.Call(ctx, gomsf.DbSetWorkspace, "default")
-	_, _ = rpc.Call(ctx, gomsf.DbDelWorkspace, testWS)
+	_, _ = rpc.Call(ctx, msfrpc.DbSetWorkspace, "default")
+	_, _ = rpc.Call(ctx, msfrpc.DbDelWorkspace, testWS)
 }
 
 func TestIntegrationRefreshFetchesAllPages(t *testing.T) {
@@ -134,7 +134,7 @@ func TestIntegrationRefreshFetchesAllPages(t *testing.T) {
 	defer dropTestWorkspace(seedRPC)
 
 	// the daemon caps a single unpaged read at 100 rows
-	raw, err := gomsf.NewDbManager(seedRPC).Hosts(context.Background(),
+	raw, err := msfrpc.NewDB(seedRPC).Hosts(context.Background(),
 		map[string]interface{}{"workspace": testWS})
 	if err != nil {
 		t.Fatalf("raw hosts read: %v", err)

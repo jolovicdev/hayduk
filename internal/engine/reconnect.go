@@ -3,14 +3,18 @@ package engine
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// reconnect runs when the monitor reports persistent RPC failure. Campaign
-// data is kept; the engine retries the link with backoff until it returns or
-// the operator disconnects.
+func isPermanentAuthError(err error) bool {
+	return err != nil && (errors.Is(err, msfrpc.ErrNotAuthenticated) ||
+		strings.Contains(strings.ToLower(err.Error()), "login failed"))
+}
+
 func (e *Engine) reconnect() {
 	e.mu.Lock()
 	if e.rpc == nil || e.conn.Status != "connected" || e.connecting {
@@ -18,40 +22,15 @@ func (e *Engine) reconnect() {
 		return
 	}
 	gen := e.gen
-	cancel := e.runCancel
-	// operations hold calls against the dropped link: end them before the
-	// retry loop starts rebuilding
 	opCancels := e.cancelOperationsLocked()
-	// the dropped link owns consoles and a login on the daemon; capture
-	// them before the reset so they can be released, not just forgotten
-	dropRPC := e.rpc
-	dropConsoleIDs := make([]string, 0, len(e.consoles))
-	for _, oc := range e.consoles {
-		dropConsoleIDs = append(dropConsoleIDs, oc.console.CID)
-	}
-	for _, t := range e.consoleTimers {
-		t.Stop()
-	}
-	e.consoleTimers = nil
-	dropRouteCID := ""
-	if e.routeConsole != nil {
-		dropRouteCID = e.routeConsole.CID
-	}
-	e.runCancel = nil
-	e.rpc = nil
-	e.monitor = nil
-	e.consoles = nil
-	e.routeConsole = nil
-	for op := range e.interactActive {
-		e.bus.send(protocol.InteractUpdate(op, &protocol.InteractState{}))
-	}
-	e.interactActive = nil
-	e.attached = nil
-	e.interactBufs = nil
+	cancel, dropRPC, dropConsoleIDs, dropRouteCID := e.teardownLinkLocked(false)
+	reconnCtx, reconnCancel := context.WithCancel(context.Background())
+	e.reconnectCancel = reconnCancel
+	e.clearInteractLocked()
 	hadListeners := e.clearListenersLocked()
 	p := protocol.ConnectParams{
-		Host: e.conn.Host, Port: e.conn.Port, SSL: e.conn.SSL, Username: e.conn.Username,
-		Password: e.lastPassword,
+		Host: e.conn.Host, Port: e.conn.Port, SSL: e.conn.SSL,
+		Username: e.conn.Username, Password: e.lastPassword,
 	}
 	e.conn.Status = "reconnecting"
 	e.logf(protocol.LevelWarn, "connection lost; reconnecting to %s:%d", p.Host, p.Port)
@@ -60,14 +39,20 @@ func (e *Engine) reconnect() {
 		e.bus.send(protocol.ListenersUpdate([]*protocol.ListenerState{}))
 	}
 	e.mu.Unlock()
+	defer func() {
+		reconnCancel()
+		e.mu.Lock()
+		if e.gen == gen {
+			e.reconnectCancel = nil
+		}
+		e.mu.Unlock()
+	}()
 	for _, opCancel := range opCancels {
 		opCancel()
 	}
 	if cancel != nil {
 		cancel()
 	}
-	// the daemon is likely the reason we are here; release is bounded and
-	// async so a stalled one cannot slow the retry loop
 	go release(dropRPC, dropConsoleIDs, dropRouteCID)
 
 	backoff := time.Second
@@ -76,36 +61,55 @@ func (e *Engine) reconnect() {
 		e.mu.Lock()
 		abandoned := e.conn.Status == "disconnected" || e.gen != gen
 		e.mu.Unlock()
-		if abandoned {
-			return // the operator disconnected or a newer connect took over
+		if abandoned || reconnCtx.Err() != nil {
+			return
 		}
-
-		err := e.bootstrap(context.Background(), p, gen)
+		err := e.bootstrap(reconnCtx, p, gen)
 		if err == nil {
 			e.mu.Lock()
-			if e.gen != gen+1 {
-				e.mu.Unlock()
-				return // superseded between commit and status flip
+			if e.gen == gen+1 {
+				e.reconnectCancel, e.conn.Status, e.conn.Error, e.errStreak = nil, "connected", "", 0
+				e.logf(protocol.LevelSuccess, "reconnected to %s:%d", p.Host, p.Port)
+				e.bus.send(protocol.ConnectionUpdate(e.conn))
+				e.broadcastSnapshotsLocked()
 			}
-			e.conn.Status = "connected"
-			e.password = p.Password
-			e.errStreak = 0
-			e.logf(protocol.LevelSuccess, "reconnected to %s:%d", p.Host, p.Port)
-			e.bus.send(protocol.ConnectionUpdate(e.conn))
-			// bootstrap swapped the whole campaign; browsers that stayed
-			// attached through the blip need the full state again
-			e.broadcastSnapshotsLocked()
 			e.mu.Unlock()
 			return
 		}
-		if errors.Is(err, errSuperseded) {
-			return // a newer connection owns the engine now
+		if errors.Is(err, errSuperseded) || reconnCtx.Err() != nil {
+			return
 		}
-
-		time.Sleep(backoff)
-		backoff *= 2
-		if backoff > maxBackoff {
-			backoff = maxBackoff
+		if isPermanentAuthError(err) {
+			e.mu.Lock()
+			if e.gen == gen {
+				e.reconnectCancel, e.lastPassword = nil, ""
+				hadRoutes, hadSessions, hadJobs := len(e.routes) > 0, len(e.sessions) > 0, len(e.jobs) > 0
+				e.routes, e.preparedAttacks = nil, nil
+				e.sessions = make(map[string]*protocol.SessionState)
+				e.jobs = make(map[string]*protocol.JobState)
+				e.conn.Status, e.conn.Error = "disconnected", err.Error()
+				e.logf(protocol.LevelError, "reconnect stopped: authentication failed: %v", err)
+				e.bus.send(protocol.ConnectionUpdate(e.conn))
+				if hadRoutes {
+					e.bus.send(protocol.RoutesUpdate([]*protocol.RouteState{}))
+				}
+				if hadSessions {
+					e.bus.send(protocol.SessionsUpdate(map[string]*protocol.SessionState{}))
+				}
+				if hadJobs {
+					e.bus.send(protocol.JobsUpdate(map[string]*protocol.JobState{}))
+				}
+			}
+			e.mu.Unlock()
+			return
 		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-reconnCtx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, maxBackoff)
 	}
 }

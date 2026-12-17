@@ -11,30 +11,76 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// Service discovery runs through Metasploit's db_nmap helper rather than a
-// portscan module: db_nmap both fingerprints the services and imports them
-// into the workspace database, so the Services table gets names and versions
-// in one pass. It runs on its own console so a long nmap invocation never
-// blocks the operator's console or the route poller.
 const (
-	serviceScanTopPorts = "1000"
-	// Hard bounds keep a wedged nmap from holding the scan slot forever and
-	// keep a large range from filling engine memory with console output.
-	serviceScanMaxDuration = 30 * time.Minute
-	serviceScanMaxOutput   = 1 << 20
-	serviceScanStartGrace  = 30 * time.Second
-	serviceScanConsoleWait = 5 * time.Second
+	serviceScanTopPorts     = "1000"
+	serviceScanMaxDuration  = 30 * time.Minute
+	serviceScanStartGrace   = 30 * time.Second
+	serviceScanConsoleWait  = 5 * time.Second
+	serviceScanDrainTimeout = 15 * time.Second
+	serviceScanRPCTimeout   = 15 * time.Second
+	serviceScanMaxPending   = 64 << 10
 )
 
-var scanPortPieceRe = regexp.MustCompile(`^[0-9]+(?:-[0-9]+)?$`)
+var (
+	scanPortPieceRe = regexp.MustCompile(`^[0-9]+(?:-[0-9]+)?$`)
+	openPortRe      = regexp.MustCompile(`(?m)(?:^|[\s:])([0-9]{1,5})/(tcp|udp)\s+open(?:\s|$)`)
+	scanFailures    = []struct {
+		subs []string
+		msg  string
+	}{
+		{[]string{"database not connected", "database isn't connected", "database is not connected"},
+			"Metasploit's database is not connected; connect it before scanning services"},
+		{[]string{"could not find nmap", "nmap: not found", "nmap not found", "nmap is not installed"},
+			"nmap is not installed on the Metasploit host; install nmap or use a portscan module"},
+		{[]string{"unknown command: db_nmap", "unknown command db_nmap"},
+			"this Metasploit build has no db_nmap command"},
+	}
+)
 
-// normalizeScanTargets validates the target list before it is interpolated
-// into a console command. nmap accepts names and addresses, but a console
-// line also accepts shell syntax, so only address/CIDR/hostname tokens pass.
+func isPlainIP(s string) bool {
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Zone() == ""
+}
+
+func validHostToken(host string) bool {
+	return host != "" && len(host) <= 253 && (validScanHostname(host) || isPlainIP(host))
+}
+
+func (e *Engine) emitOp(ws, operator, status, level, summary, msg string) (string, string) {
+	e.eventfOpIn(ws, operator, level, "%s", msg)
+	return status, summary
+}
+
+func addrFam(a netip.Addr) int {
+	if a.Is6() {
+		return 6
+	}
+	return 4
+}
+
+func parseScanTarget(target string) (norm string, fam int, ok bool) {
+	if strings.HasPrefix(target, "-") || len(target) > 253 {
+		return "", 0, false
+	}
+	if addr, err := netip.ParseAddr(target); err == nil && addr.Zone() == "" {
+		return addr.String(), addrFam(addr), true
+	}
+	if strings.Contains(target, "/") {
+		if prefix, err := netip.ParsePrefix(target); err == nil && prefix.Addr().Zone() == "" {
+			return prefix.String(), addrFam(prefix.Addr()), true
+		}
+		return "", 0, false
+	}
+	if !validScanHostname(target) {
+		return "", 0, false
+	}
+	return target, 0, true
+}
+
 func normalizeScanTargets(raw string) (string, error) {
 	fields := strings.Fields(strings.ReplaceAll(raw, ",", " "))
 	if len(fields) == 0 {
@@ -43,43 +89,34 @@ func normalizeScanTargets(raw string) (string, error) {
 	if len(fields) > 64 {
 		return "", errors.New("too many targets (maximum 64)")
 	}
+	out := make([]string, 0, len(fields))
+	var hasV4, hasV6 bool
 	for _, target := range fields {
-		if strings.HasPrefix(target, "-") || len(target) > 253 {
+		norm, fam, ok := parseScanTarget(target)
+		if !ok {
 			return "", fmt.Errorf("invalid target %q", target)
 		}
-		if _, err := netip.ParseAddr(target); err == nil {
-			continue
-		}
-		if strings.Contains(target, "/") {
-			if _, err := netip.ParsePrefix(target); err != nil {
-				return "", fmt.Errorf("invalid target %q", target)
-			}
-			continue
-		}
-		if !validScanHostname(target) {
-			return "", fmt.Errorf("invalid target %q", target)
-		}
+		hasV4, hasV6 = hasV4 || fam == 4, hasV6 || fam == 6
+		out = append(out, norm)
 	}
-	return strings.Join(fields, " "), nil
+	if hasV4 && hasV6 {
+		return "", errors.New("cannot mix IPv4 and IPv6 targets in one scan")
+	}
+	return strings.Join(out, " "), nil
 }
 
-// validScanHostname is deliberately narrower than DNS: letters, digits,
-// hyphens and dots, with no empty label and no leading/trailing hyphen.
 func validScanHostname(name string) bool {
 	if name == "" || len(name) > 253 {
 		return false
 	}
-	for _, label := range strings.Split(name, ".") {
+	for label := range strings.SplitSeq(name, ".") {
 		if label == "" || len(label) > 63 {
 			return false
 		}
-		for i := 0; i < len(label); i++ {
+		for i := range len(label) {
 			c := label[i]
-			alnum := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
-			if !alnum && c != '-' {
-				return false
-			}
-			if c == '-' && (i == 0 || i == len(label)-1) {
+			alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+			if (!alnum && c != '-') || (c == '-' && (i == 0 || i == len(label)-1)) {
 				return false
 			}
 		}
@@ -87,9 +124,6 @@ func validScanHostname(name string) bool {
 	return true
 }
 
-// normalizeScanPorts accepts comma-separated ports and ranges, the syntax
-// nmap's -p option uses. It normalizes whitespace and validates every bound
-// before the value reaches the console.
 func normalizeScanPorts(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -107,12 +141,12 @@ func normalizeScanPorts(raw string) (string, error) {
 		}
 		loText, hiText, isRange := strings.Cut(part, "-")
 		lo, err := strconv.Atoi(loText)
-		if err != nil || lo < 1 || lo > 65535 {
+		if err != nil || !validPort(lo) {
 			return "", fmt.Errorf("invalid port %q", loText)
 		}
 		if isRange {
 			hi, err := strconv.Atoi(hiText)
-			if err != nil || hi < lo || hi > 65535 {
+			if err != nil || hi < lo || !validPort(hi) {
 				return "", fmt.Errorf("invalid port range %q", part)
 			}
 			out = append(out, strconv.Itoa(lo)+"-"+strconv.Itoa(hi))
@@ -123,10 +157,14 @@ func normalizeScanPorts(raw string) (string, error) {
 	return strings.Join(out, ","), nil
 }
 
-// serviceScanCommand builds the console line. Every interpolated value has
-// already passed the validators above.
 func serviceScanCommand(target, ports string, skipDiscovery bool) string {
 	args := []string{"db_nmap", "-sV", "--version-light", "-T4", "--open"}
+	for tok := range strings.FieldsSeq(target) {
+		if _, fam, ok := parseScanTarget(tok); ok && fam == 6 {
+			args = append(args, "-6")
+			break
+		}
+	}
 	if ports != "" {
 		args = append(args, "-p", ports)
 	} else {
@@ -135,49 +173,103 @@ func serviceScanCommand(target, ports string, skipDiscovery bool) string {
 	if skipDiscovery {
 		args = append(args, "-Pn")
 	}
-	args = append(args, target)
-	return strings.Join(args, " ")
+	return strings.Join(append(args, target), " ")
 }
 
-// openPortCount counts the "22/tcp open ssh" lines in db_nmap's console
-// output. It is only used for the completion event, so a conservative
-// pattern is preferable to guessing at a version string.
-var openPortRe = regexp.MustCompile(`(?m)(?:^|[\s:])([0-9]{1,5})/(tcp|udp)\s+open\b`)
+func openPortCount(output string) int { return len(openPortRe.FindAllStringSubmatchIndex(output, -1)) }
 
-func openPortCount(output string) int {
-	return len(openPortRe.FindAllStringSubmatchIndex(output, -1))
-}
-
-// serviceScanFailure turns the common db_nmap prerequisites into an
-// actionable error. A scan that simply finds nothing is not an error.
-func serviceScanFailure(output string) string {
-	lower := strings.ToLower(output)
-	switch {
-	case strings.Contains(lower, "database not connected"),
-		strings.Contains(lower, "database isn't connected"),
-		strings.Contains(lower, "database is not connected"):
-		return "Metasploit's database is not connected; connect it before scanning services"
-	case strings.Contains(lower, "could not find nmap"),
-		strings.Contains(lower, "nmap: not found"),
-		strings.Contains(lower, "nmap not found"),
-		strings.Contains(lower, "nmap is not installed"),
-		strings.Contains(lower, "no such file or directory") && strings.Contains(lower, "nmap"):
-		return "nmap is not installed on the Metasploit host; install nmap or use a portscan module"
-	case strings.Contains(lower, "unknown command: db_nmap"),
-		strings.Contains(lower, "unknown command db_nmap"):
-		return "this Metasploit build has no db_nmap command"
-	case (strings.Contains(lower, "[-] error") || strings.Contains(lower, "[-] unknown command")) &&
-		!strings.Contains(lower, "nmap done"):
-		return "db_nmap reported an error; check the target and the Metasploit console"
+func serviceScanSpecificFailure(lower string) string {
+	for _, f := range scanFailures {
+		for _, sub := range f.subs {
+			if strings.Contains(lower, sub) {
+				return f.msg
+			}
+		}
+	}
+	if strings.Contains(lower, "no such file or directory") && strings.Contains(lower, "nmap") {
+		return scanFailures[1].msg
 	}
 	return ""
 }
 
-// servicesScan starts an asynchronous version scan as an engine operation.
-// The command returns immediately so a slow scan does not hold the operator's
-// command slot; completion lands in the operation, the event log and the
-// Services resource. The scan is anchored to the engine's run context, not the
-// websocket command context, so closing the browser does not abort it.
+func serviceScanFailure(output string) string {
+	lower := strings.ToLower(output)
+	if msg := serviceScanSpecificFailure(lower); msg != "" {
+		return msg
+	}
+	if (strings.Contains(lower, "[-] error") || strings.Contains(lower, "[-] unknown command")) && !strings.Contains(lower, "nmap done") {
+		return genericScanErr
+	}
+	return ""
+}
+
+const genericScanErr = "db_nmap reported an error; check the target and the Metasploit console"
+
+type scanOutputResult struct {
+	openPorts int
+	failure   string
+}
+
+type scanOutputTracker struct {
+	pending, fatalErr                  string
+	sawNmapDone, startedScan, hasError bool
+	openPorts                          int
+}
+
+func (t *scanOutputTracker) feed(rawChunk string) {
+	data := t.pending + cleanOutput(rawChunk)
+	for {
+		line, rest, ok := strings.Cut(data, "\n")
+		if !ok {
+			break
+		}
+		t.processLine(line)
+		data = rest
+	}
+	if len(data) > serviceScanMaxPending {
+		t.processLine(data[:serviceScanMaxPending])
+		data = data[serviceScanMaxPending:]
+	}
+	t.pending = data
+}
+
+func (t *scanOutputTracker) finish() {
+	if t.pending != "" {
+		t.processLine(t.pending)
+		t.pending = ""
+	}
+}
+
+func (t *scanOutputTracker) processLine(line string) {
+	if line == "" {
+		return
+	}
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "nmap done") {
+		t.sawNmapDone, t.startedScan = true, true
+	} else if strings.Contains(lower, "starting nmap") || strings.Contains(lower, "nmap scan report") {
+		t.startedScan = true
+	}
+	t.openPorts += openPortCount(line)
+	if msg := serviceScanSpecificFailure(lower); msg != "" {
+		if t.fatalErr == "" {
+			t.fatalErr = msg
+		}
+		t.startedScan = true
+		return
+	}
+	if strings.Contains(lower, "[-] error") || strings.Contains(lower, "[-] unknown command") {
+		t.hasError, t.startedScan = true, true
+	}
+}
+
+func (t *scanOutputTracker) result() scanOutputResult {
+	if t.fatalErr == "" && t.hasError && !t.sawNmapDone {
+		return scanOutputResult{openPorts: t.openPorts, failure: genericScanErr}
+	}
+	return scanOutputResult{openPorts: t.openPorts, failure: t.fatalErr}
+}
+
 func (e *Engine) servicesScan(_ context.Context, operator, ws string, p protocol.ServiceScanParams) (json.RawMessage, *protocol.ErrorBody) {
 	target, err := normalizeScanTargets(p.Target)
 	if err != nil {
@@ -199,57 +291,48 @@ func (e *Engine) servicesScan(_ context.Context, operator, ws string, p protocol
 	return mustJSON(protocol.ServiceScanPayload{Target: target, Ports: ports, OperationID: id}), nil
 }
 
-func (e *Engine) runServiceScan(ctx context.Context, rpc gomsf.RPCCaller, opID, operator, ws, target, ports string, skipDiscovery bool) {
+func (e *Engine) runServiceScan(ctx context.Context, rpc msfrpc.RPCCaller, opID, operator, ws, target, ports string, skipDiscovery bool) {
 	status, summary := protocol.OpFailed, "service scan failed"
 	defer func() { e.finishOperation(opID, status, summary) }()
 
-	command := serviceScanCommand(target, ports, skipDiscovery)
 	e.eventfOpIn(ws, operator, protocol.LevelInfo, "service scan started on %s", target)
-
-	output, err := e.runScanConsole(ctx, rpc, command)
+	res, err := e.runScanConsole(ctx, rpc, serviceScanCommand(target, ports, skipDiscovery))
 	if err != nil {
 		if ctx.Err() != nil {
-			status = protocol.OpCanceled
-			summary = "service scan canceled"
+			status, summary = e.emitOp(ws, operator, protocol.OpCanceled, protocol.LevelWarn, "service scan canceled", "service scan canceled on "+target)
 			return
 		}
-		summary = "service scan failed: " + err.Error()
-		e.eventfOpIn(ws, operator, protocol.LevelError, "service scan failed: %v", err)
+		msg := "service scan failed: " + err.Error()
+		status, summary = e.emitOp(ws, operator, protocol.OpFailed, protocol.LevelError, msg, msg)
 		return
 	}
-	if failure := serviceScanFailure(output); failure != "" {
-		summary = "service scan failed: " + failure
-		e.eventfOpIn(ws, operator, protocol.LevelError, "service scan failed: %s", failure)
+	if res.failure != "" {
+		msg := "service scan failed: " + res.failure
+		status, summary = e.emitOp(ws, operator, protocol.OpFailed, protocol.LevelError, msg, msg)
 		return
 	}
 
 	before := e.serviceCount()
 	if err := e.refreshDB(ctx); err != nil {
 		if ctx.Err() != nil {
-			status = protocol.OpCanceled
-			summary = "service scan canceled"
+			status, summary = e.emitOp(ws, operator, protocol.OpCanceled, protocol.LevelWarn, "service scan canceled", "service scan canceled on "+target)
 			return
 		}
-		summary = "service scan finished, but the workspace refresh failed: " + err.Error()
-		e.eventfOpIn(ws, operator, protocol.LevelWarn, "service scan finished, but the workspace refresh failed: %v", err)
+		msg := "service scan finished, but the workspace refresh failed: " + err.Error()
+		status, summary = e.emitOp(ws, operator, protocol.OpFailed, protocol.LevelWarn, msg, msg)
 		return
 	}
-	after := e.serviceCount()
-	found := openPortCount(output)
-	status = protocol.OpDone
+	found, added := res.openPorts, e.serviceCount()-before
 	switch {
 	case found == 0:
-		summary = "no open ports found; check the target and port range"
-		e.eventfOpIn(ws, operator, protocol.LevelWarn,
-			"service scan finished on %s: no open ports found; check the target and port range", target)
-	case after > before:
-		summary = fmt.Sprintf("%d open port(s), %d new service row(s)", found, after-before)
-		e.eventfOpIn(ws, operator, protocol.LevelSuccess,
-			"service scan finished on %s: %d open port(s) detected, %d new service row(s)", target, found, after-before)
+		sum := "no open ports found; check the target and port range"
+		status, summary = e.emitOp(ws, operator, protocol.OpDone, protocol.LevelWarn, sum, fmt.Sprintf("service scan finished on %s: %s", target, sum))
+	case added > 0:
+		sum := fmt.Sprintf("%d open port(s), %d new service row(s)", found, added)
+		status, summary = e.emitOp(ws, operator, protocol.OpDone, protocol.LevelSuccess, sum, fmt.Sprintf("service scan finished on %s: %d open port(s) detected, %d new service row(s)", target, found, added))
 	default:
-		summary = fmt.Sprintf("%d open port(s) detected", found)
-		e.eventfOpIn(ws, operator, protocol.LevelSuccess,
-			"service scan finished on %s: %d open port(s) detected", target, found)
+		sum := fmt.Sprintf("%d open port(s) detected", found)
+		status, summary = e.emitOp(ws, operator, protocol.OpDone, protocol.LevelSuccess, sum, fmt.Sprintf("service scan finished on %s: %s", target, sum))
 	}
 }
 
@@ -259,123 +342,99 @@ func (e *Engine) serviceCount() int {
 	return len(e.services)
 }
 
-// runScanConsole creates a disposable console, drains its banner, runs the
-// command, and reads until the prompt settles. The command owns the console
-// for its whole run, so no operator output is interleaved and no toolsMu is
-// needed; session-tool serialization protects a different stream.
-func (e *Engine) runScanConsole(ctx context.Context, rpc gomsf.RPCCaller, command string) (string, error) {
-	cm := gomsf.NewConsoleManager(rpc)
-	con, err := cm.Create(ctx)
+func scanTimeoutErr(ctx, scanCtx context.Context, err error) error {
+	if errors.Is(scanCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+		return fmt.Errorf("scan exceeded %s", serviceScanMaxDuration)
+	}
+	return err
+}
+
+func (e *Engine) runScanConsole(ctx context.Context, rpc msfrpc.RPCCaller, command string) (scanOutputResult, error) {
+	scanCtx, cancelScan := context.WithTimeout(ctx, serviceScanMaxDuration)
+	defer cancelScan()
+
+	cctx, ccancel := context.WithTimeout(scanCtx, serviceScanRPCTimeout)
+	con, err := msfrpc.CreateConsole(cctx, rpc)
+	ccancel()
 	if err != nil {
-		return "", err
+		return scanOutputResult{}, scanTimeoutErr(ctx, scanCtx, err)
 	}
+	console := msfrpc.NewConsole(rpc, con.ID)
 	defer func() {
-		dctx, cancel := context.WithTimeout(context.Background(), serviceScanConsoleWait)
-		defer cancel()
-		_ = cm.Destroy(dctx, con.ID)
+		if ctx.Err() != nil || scanCtx.Err() != nil {
+			ictx, icancel := context.WithTimeout(context.Background(), serviceScanConsoleWait)
+			_ = console.Write(ictx, "\x03")
+			icancel()
+		}
+		dctx, dcancel := context.WithTimeout(context.Background(), serviceScanConsoleWait)
+		defer dcancel()
+		_ = msfrpc.DestroyConsole(dctx, rpc, con.ID)
 	}()
-	console := gomsf.NewMsfConsole(rpc, con.ID)
-	// The new console prints its banner asynchronously. Drain it before the
-	// write so the completion heuristic sees only the scan's output.
-	if err := e.drainScanConsole(ctx, console); err != nil {
-		return "", err
+
+	dctx, dcancel := context.WithTimeout(scanCtx, serviceScanDrainTimeout)
+	err = e.drainScanConsole(dctx, console)
+	dcancel()
+	if err != nil {
+		return scanOutputResult{}, scanTimeoutErr(ctx, scanCtx, err)
 	}
-	if err := console.Write(ctx, command+"\n"); err != nil {
-		return "", err
+	wctx, wcancel := context.WithTimeout(scanCtx, serviceScanRPCTimeout)
+	err = console.Write(wctx, command+"\n")
+	wcancel()
+	if err != nil {
+		return scanOutputResult{}, scanTimeoutErr(ctx, scanCtx, err)
 	}
 
-	var out strings.Builder
-	started := time.Now()
-	idle := 0
-	startedScan := false
+	var tracker scanOutputTracker
+	started, idle, step, startedScan := time.Now(), 0, 0, false
+	steady := min(e.cfg.OutputInterval, 200*time.Millisecond)
 	for {
-		if time.Since(started) > serviceScanMaxDuration {
-			return out.String(), fmt.Errorf("scan exceeded %s", serviceScanMaxDuration)
+		if !sleepCtx(scanCtx, adaptivePollDelay(step, steady)) {
+			tracker.finish()
+			return tracker.result(), scanTimeoutErr(ctx, scanCtx, ctx.Err())
 		}
-		select {
-		case <-ctx.Done():
-			return out.String(), ctx.Err()
-		case <-time.After(min(e.cfg.OutputInterval, 200*time.Millisecond)):
-		}
-		result, err := console.Read(ctx)
+		result, err := readConsoleTimeout(scanCtx, console, serviceScanRPCTimeout)
 		if err != nil {
-			if ctx.Err() != nil {
-				return out.String(), ctx.Err()
-			}
-			return out.String(), err
+			tracker.finish()
+			return tracker.result(), scanTimeoutErr(ctx, scanCtx, err)
 		}
-		appendScanOutput(&out, result.Data)
-		if result.Data != "" && !startedScan && scanOutputStarted(out.String()) {
-			startedScan = true
-		}
-		if result.Busy {
-			startedScan = true
-			idle = 0
+		tracker.feed(result.Data)
+		startedScan = startedScan || tracker.startedScan || result.Busy
+		if result.Busy || result.Data != "" {
+			idle, step = 0, 0
 			continue
 		}
-		if result.Data != "" {
-			idle = 0
-			continue
-		}
-		// A newly written command can sit in the queue while the console
-		// reports idle; don't declare completion during that start window.
+		step++
 		if !startedScan {
 			if time.Since(started) < serviceScanStartGrace {
 				continue
 			}
-			return out.String(), errors.New("scan command produced no output; check that nmap is available on the Metasploit host")
+			tracker.finish()
+			return tracker.result(), errors.New("scan command produced no output; check that nmap is available on the Metasploit host")
 		}
-		idle++
-		if idle >= 3 {
-			return out.String(), nil
+		if idle++; idle >= 3 {
+			tracker.finish()
+			return tracker.result(), nil
 		}
 	}
 }
 
-// drainScanConsole consumes the new console's banner before the command is
-// written, so a late banner cannot be mistaken for scan output.
-func (e *Engine) drainScanConsole(ctx context.Context, console *gomsf.MsfConsole) error {
-	quiet := 0
-	for {
-		select {
-		case <-ctx.Done():
+func (e *Engine) drainScanConsole(ctx context.Context, console *msfrpc.ConsoleClient) error {
+	quiet, step := 0, 0
+	steady := min(e.cfg.OutputInterval, 100*time.Millisecond)
+	for quiet < 3 {
+		if !sleepCtx(ctx, adaptivePollDelay(step, steady)) {
 			return ctx.Err()
-		case <-time.After(min(e.cfg.OutputInterval, 100*time.Millisecond)):
 		}
-		result, err := console.Read(ctx)
+		result, err := readConsoleTimeout(ctx, console, serviceScanRPCTimeout)
 		if err != nil {
 			return err
 		}
 		if result.Busy || result.Data != "" {
-			quiet = 0
-			continue
-		}
-		quiet++
-		if quiet >= 3 {
-			return nil
+			quiet, step = 0, 0
+		} else {
+			quiet++
+			step++
 		}
 	}
-}
-
-// scanOutputStarted separates the command's first real output from a late
-// console banner. nmap always announces itself; the diagnostics path covers
-// a missing nmap/database before any scan line appears.
-func scanOutputStarted(data string) bool {
-	lower := strings.ToLower(data)
-	if strings.Contains(lower, "starting nmap") ||
-		strings.Contains(lower, "nmap scan report") ||
-		strings.Contains(lower, "nmap done") {
-		return true
-	}
-	return serviceScanFailure(data) != ""
-}
-
-func appendScanOutput(out *strings.Builder, data string) {
-	if out.Len() >= serviceScanMaxOutput || data == "" {
-		return
-	}
-	if remaining := serviceScanMaxOutput - out.Len(); len(data) > remaining {
-		data = data[:remaining]
-	}
-	out.WriteString(data)
+	return nil
 }

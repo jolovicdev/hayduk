@@ -1,15 +1,13 @@
 package engine
 
 import (
-	"sort"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// OperatorJoin and OperatorLeave track connected team operators. The first socket
-// under a name gets a private msf console, and the last one's departure
-// schedules its console and session attachments for release after a linger.
 func (e *Engine) OperatorJoin(name string)  { e.operatorDelta(name, 1) }
 func (e *Engine) OperatorLeave(name string) { e.operatorDelta(name, -1) }
 
@@ -21,55 +19,41 @@ func (e *Engine) operatorDelta(name string, delta int) {
 	if e.operators == nil {
 		e.operators = make(map[string]int)
 	}
-	next := e.operators[name] + delta
-	changed := false
+	prev := e.operators[name]
+	next := prev + delta
 	becamePresent, becameAbsent := false, false
 	switch {
-	case next <= 0 && e.operators[name] > 0:
+	case next <= 0 && prev > 0:
 		delete(e.operators, name)
 		e.logf(protocol.LevelInfo, "operator %s left", name)
-		changed = true
 		becameAbsent = true
-	case next > 0 && e.operators[name] == 0:
+	case next > 0 && prev == 0:
 		e.operators[name] = next
 		e.logf(protocol.LevelInfo, "operator %s joined", name)
-		changed = true
 		becamePresent = true
-	default:
-		if next > 0 {
-			e.operators[name] = next
-		}
-	}
-	if becamePresent {
-		// a rejoin inside the linger resumes the kept console
 		if t := e.consoleTimers[name]; t != nil {
 			t.Stop()
 			delete(e.consoleTimers, name)
 		}
+	case next > 0:
+		e.operators[name] = next
 	}
-	list := e.operatorListLocked()
-	if changed {
-		e.bus.send(protocol.OperatorsUpdate(list))
+	if becamePresent || becameAbsent {
+		e.bus.send(protocol.OperatorsUpdate(e.operatorListLocked()))
+	}
+	if becameAbsent {
+		e.scheduleConsoleDropLocked(name)
 	}
 	rpc, runCtx := e.rpc, e.runCtx
 	e.mu.Unlock()
 	if becamePresent && rpc != nil {
-		e.ensureConsole(runCtx, name)
-	}
-	if becameAbsent {
-		e.scheduleConsoleDrop(name)
+		go e.ensureConsole(runCtx, name)
 	}
 }
 
-// scheduleConsoleDrop arms the linger timer for a departed operator. A
-// per-operator generation counter identifies each armed timer so a
-// rejoin-and-leave cycle cannot have an older timer drop the newer stay,
-// and passing the generation by value avoids any closure race on the timer pointer.
-func (e *Engine) scheduleConsoleDrop(name string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+func (e *Engine) scheduleConsoleDropLocked(name string) {
 	if e.operators[name] > 0 {
-		return // already rejoined
+		return
 	}
 	if e.consoleTimers == nil {
 		e.consoleTimers = make(map[string]*time.Timer)
@@ -85,9 +69,6 @@ func (e *Engine) scheduleConsoleDrop(name string) {
 	e.consoleTimers[name] = time.AfterFunc(e.cfg.ConsoleLinger, func() { e.dropOperatorConsole(name, gen) })
 }
 
-// dropOperatorConsole releases a departed operator's console and session
-// attachments once the linger expired. Shared transcripts and watches
-// survive while another operator still holds the session.
 func (e *Engine) dropOperatorConsole(name string, gen uint64) {
 	e.mu.Lock()
 	if e.consoleTimers[name] == nil || e.consoleTimerGen[name] != gen || e.operators[name] > 0 {
@@ -102,22 +83,16 @@ func (e *Engine) dropOperatorConsole(name string, gen uint64) {
 		oc.cancel()
 		cid = oc.console.CID
 	}
-	unwatch := e.detachOperatorLocked(name)
 	rpc, mon := e.rpc, e.monitor
+	for _, sid := range e.detachOperatorLocked(name) {
+		e.syncSessionWatchLocked(mon, sid)
+	}
 	e.mu.Unlock()
 	if cid != "" && rpc != nil {
 		go releaseConsoles(rpc, []string{cid})
 	}
-	if mon != nil {
-		for _, sid := range unwatch {
-			mon.UnwatchSession(sid)
-		}
-	}
 }
 
-// detachOperatorLocked removes every session attachment of one operator
-// and returns the sessions nobody holds anymore (their transcripts were
-// dropped and their watches must end). Callers hold e.mu.
 func (e *Engine) detachOperatorLocked(name string) []string {
 	var unwatch []string
 	for sid := range e.attached[name] {
@@ -131,8 +106,6 @@ func (e *Engine) detachOperatorLocked(name string) []string {
 	return unwatch
 }
 
-// sessionHeldByOtherLocked reports whether any operator other than name
-// still holds sid open. Callers hold e.mu.
 func (e *Engine) sessionHeldByOtherLocked(name, sid string) bool {
 	for op, sids := range e.attached {
 		if op != name && sids[sid] {
@@ -142,21 +115,8 @@ func (e *Engine) sessionHeldByOtherLocked(name, sid string) bool {
 	return false
 }
 
-// sessionHeldLocked reports whether any operator holds sid open.
-func (e *Engine) sessionHeldLocked(sid string) bool {
-	for _, sids := range e.attached {
-		if sids[sid] {
-			return true
-		}
-	}
-	return false
-}
+func (e *Engine) sessionHeldLocked(sid string) bool { return e.sessionHeldByOtherLocked("\x00", sid) }
 
 func (e *Engine) operatorListLocked() []string {
-	out := make([]string, 0, len(e.operators))
-	for name := range e.operators {
-		out = append(out, name)
-	}
-	sort.Strings(out)
-	return out
+	return slices.Sorted(maps.Keys(e.operators))
 }

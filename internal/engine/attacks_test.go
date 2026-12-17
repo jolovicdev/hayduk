@@ -3,10 +3,11 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -65,12 +66,14 @@ func TestMatchAttacks(t *testing.T) {
 }
 
 func TestMatchAttacksNoServices(t *testing.T) {
-	if got := matchAttacks([]string{"windows/smb/ms17_010_eternalblue"}, nil, "windows"); got != nil {
-		t.Fatalf("expected no matches without services, got %+v", got)
+	got := matchAttacks([]string{"windows/smb/ms17_010_eternalblue"}, nil, "windows")
+	if got == nil || len(got) != 0 {
+		t.Fatalf("expected non-nil empty matches without services, got %#v", got)
 	}
 	svc := []*protocol.ServiceState{{Port: 0, Proto: "tcp", Name: "unknown"}}
-	if got := matchAttacks([]string{"windows/smb/ms17_010_eternalblue"}, svc, ""); got != nil {
-		t.Fatalf("unnamed unknown services should not match, got %+v", got)
+	got = matchAttacks([]string{"windows/smb/ms17_010_eternalblue"}, svc, "")
+	if got == nil || len(got) != 0 {
+		t.Fatalf("unnamed unknown services should return empty slice, got %#v", got)
 	}
 }
 
@@ -90,8 +93,8 @@ func TestMatchAttacksSkipsClosedServices(t *testing.T) {
 	if len(matches) != 1 || matches[0].Name != "multi/http/workspace_one_upload" {
 		t.Fatalf("only the open service should match, got %+v", matches)
 	}
-	if matchAttacks(exploits[:1], services[:1], "") != nil {
-		t.Fatal("a closed service must not match")
+	if got := matchAttacks(exploits[:1], services[:1], ""); len(got) != 0 {
+		t.Fatalf("a closed service must not match, got %+v", got)
 	}
 }
 
@@ -142,8 +145,71 @@ func TestMatchAttacksIgnoresTransportNames(t *testing.T) {
 		"windows/smb/ms17_010_eternalblue",
 	}
 	transport := []*protocol.ServiceState{{Host: "h", Port: 445, Proto: "tcp", Name: "tcp"}}
-	if got := matchAttacks(exploits, transport, "windows"); got != nil {
+	if got := matchAttacks(exploits, transport, "windows"); len(got) != 0 {
 		t.Fatalf("transport-named rows must not match, got %+v", got)
+	}
+}
+
+func TestServiceTokenStripsTLSPrefixes(t *testing.T) {
+	cases := map[string]string{
+		"ssl/mysql":        "mysql",
+		"tls/microsoft-ds": "smb",
+		"ssl/unknown":      "",
+		"tls/ssl":          "",
+		"ssl/":             "",
+		"ssl/http":         "http",
+	}
+	for in, want := range cases {
+		if got := serviceToken(in, 443); got != want {
+			t.Errorf("serviceToken(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestMatchAttacksTokenBoundariesAndOSPlatforms(t *testing.T) {
+	exploits := []string{
+		"windows/misc/psexec",
+		"windows/misc/powershell_runner",
+		"linux/misc/tftp_upload",
+		"linux/misc/circle_ci_rce",
+		"linux/misc/ftp_upload",
+		"osx/http/apple_bug",
+		"macos/http/apple_bug2",
+		"freebsd/http/bsd_bug",
+		"openbsd/http/obsd_bug",
+		"solaris/http/sol_bug",
+		"android/http/droid_bug",
+	}
+	svcs := []*protocol.ServiceState{
+		{Host: "h", Port: 1, Name: "exec"},
+		{Host: "h", Port: 2, Name: "shell"},
+		{Host: "h", Port: 3, Name: "ftp"},
+		{Host: "h", Port: 4, Name: "irc"},
+	}
+	got := matchAttacks(exploits, svcs, "")
+	if len(got) != 1 || got[0].Name != "linux/misc/ftp_upload" {
+		t.Fatalf("expected only delimited ftp_upload match, got %+v", got)
+	}
+
+	osCases := []struct {
+		osName string
+		want   string
+	}{
+		{"macOS 14.5", "osx"},
+		{"Darwin 23.0", "osx"},
+		{"FreeBSD 13", "freebsd"},
+		{"OpenBSD 7.4", "openbsd"},
+		{"SunOS 5.11", "solaris"},
+		{"Android 14 (Linux)", "android"},
+	}
+	for _, tc := range osCases {
+		if p := osPathPrefix(tc.osName); p != tc.want {
+			t.Errorf("osPathPrefix(%q) = %q, want %q", tc.osName, p, tc.want)
+		}
+	}
+	osxMatches := matchAttacks(exploits, []*protocol.ServiceState{{Host: "h", Port: 80, Name: "http"}}, "macOS 14")
+	if len(osxMatches) != 2 {
+		t.Fatalf("macOS should keep osx/ and macos/ and exclude freebsd/openbsd/solaris/android, got %+v", osxMatches)
 	}
 }
 
@@ -196,14 +262,14 @@ func TestMatchAttacksFiltersForeignPlatforms(t *testing.T) {
 
 func TestAttacksFindCommand(t *testing.T) {
 	fake := stdFake()
-	fake.setList(gomsf.ModuleExploits, "modules",
+	fake.setList(msfrpc.ModuleExploits, "modules",
 		"windows/smb/ms17_010_eternalblue", "multi/http/test_upload", "linux/local/nothing")
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"hosts": []interface{}{map[string]interface{}{
 			"host": "10.0.0.5", "address": "10.0.0.5", "os_name": "Windows Server 2016",
 		}}}, nil
 	})
-	fake.set(gomsf.DbServices, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbServices, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"services": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "port": 445, "proto": "tcp", "name": "smb"},
 			map[string]interface{}{"host": "10.0.0.5", "port": 80, "proto": "tcp", "name": "http"},
@@ -316,5 +382,31 @@ func TestMatchAttacksPrefersHigherRanks(t *testing.T) {
 	}
 	if matches[0].Rank != "excellent" || matches[3].Rank != "manual" {
 		t.Fatalf("ranks not attached: %+v", matches)
+	}
+}
+
+func BenchmarkMatchAttacks(b *testing.B) {
+	plats := []string{"windows", "linux", "unix", "multi", "osx", "freebsd"}
+	cats := []string{"http", "smb", "ssh", "ftp", "rdp", "smtp", "imap", "dns", "misc", "local", "fileformat", "dos"}
+	exploits := make([]string, 0, 3200)
+	for i := range 3200 {
+		exploits = append(exploits, fmt.Sprintf("%s/%s/mod_%04d_check", plats[i%len(plats)], cats[i%len(cats)], i))
+	}
+	prepared := prepareAttacks(exploits)
+	services := []*protocol.ServiceState{
+		{Host: "10.0.0.5", Port: 445, Proto: "tcp", Name: "smb", State: "open"},
+		{Host: "10.0.0.5", Port: 80, Proto: "tcp", Name: "http", State: "open"},
+		{Host: "10.0.0.5", Port: 3389, Proto: "tcp", Name: "rdp", State: "open"},
+	}
+	ranks := map[string]string{
+		"exploit/windows/smb/mod_0001_check": "excellent",
+		"exploit/windows/rdp/mod_0004_check": "great",
+	}
+	b.ResetTimer()
+	for range b.N {
+		got := matchPreparedAttacks(prepared, services, "Windows Server 2019", ranks)
+		if len(got) == 0 {
+			b.Fatal("expected matches")
+		}
 	}
 }

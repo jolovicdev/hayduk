@@ -1,66 +1,53 @@
 package engine
 
 import (
+	"maps"
 	"sync"
 
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// busQueueCap bounds the producer queue. Producers can outpace the single
-// broadcaster during event storms; on overflow every subscriber is closed
-// and the queue cleared - clients reconnect and take a fresh snapshot
-// rather than sitting on a silently lossy feed.
 const busQueueCap = 8192
 
-// busMsg is one queued broadcast stamped with the sequence assigned at
-// enqueue time. The sequence is what makes snapshot handshakes safe: a
-// subscriber starts at the sequence observed when it joined, so messages
-// queued before it existed are skipped even if the broadcaster has not
-// drained them yet.
 type busMsg struct {
 	seq int64
 	m   protocol.ServerMessage
 }
 
-// busSub is one registered subscriber. after is the last sequence that
-// predates the subscription: everything at or below it is already reflected
-// in the snapshot the subscriber took (or will take) alongside joining.
 type busSub struct {
-	ch    chan protocol.ServerMessage
-	after int64
+	ch       chan protocol.ServerMessage
+	after    int64
+	filtered bool
+	operator string
 }
 
-// bus fans messages out to subscribers. Sends never block the engine: the
-// producer appends to a bounded queue; one broadcaster goroutine delivers
-// to each subscriber with a bounded channel, closing subscribers that fall
-// behind (they reconnect and resnapshot).
+// bus fans messages out without blocking producers; slow subscribers are
+// closed so clients reconnect and resnapshot.
 type bus struct {
-	mu       sync.Mutex
-	cond     *sync.Cond
-	queue    []busMsg
-	subs     map[int]*busSub
-	nextID   int
-	seq      int64
-	stopped  bool
-	overflow bool
-	stopOnce sync.Once
+	mu          sync.Mutex
+	cond        *sync.Cond
+	queue       []busMsg
+	subs        map[int]*busSub
+	nextID      int
+	seq         int64
+	stopped     bool
+	overflow    bool
+	overflowSeq int64
+	stopOnce    sync.Once
 }
 
 func newBus() *bus {
-	b := &bus{
-		subs: make(map[int]*busSub),
-	}
+	b := &bus{subs: make(map[int]*busSub)}
 	b.cond = sync.NewCond(&b.mu)
 	return b
 }
 
-// shutdown wakes the broadcaster and stops delivery. Safe to call once.
 func (b *bus) shutdown() {
 	b.stopOnce.Do(func() {
 		b.mu.Lock()
-		defer b.mu.Unlock()
 		b.stopped = true
 		b.cond.Broadcast()
+		b.mu.Unlock()
 	})
 }
 
@@ -73,21 +60,18 @@ func (b *bus) send(m protocol.ServerMessage) {
 	b.seq++
 	b.queue = append(b.queue, busMsg{seq: b.seq, m: m})
 	if len(b.queue) > busQueueCap {
-		// bound memory now; run() closes every subscriber and drops the
-		// backlog - silently shedding a few messages while subscribers
-		// stay open would leave them stale forever
-		b.overflow = true
-		b.queue = b.queue[len(b.queue)-busQueueCap:]
+		b.overflow, b.overflowSeq, b.queue = true, b.seq, nil
 	}
 	b.cond.Signal()
 }
 
-// subscribe registers a subscriber whose delivery starts strictly after the
-// messages already queued: the returned channel never carries a broadcast
-// that predates the subscription. Callers that pair the subscription with a
-// state snapshot must hold the state lock across both for that guarantee to
-// line up with the snapshot's contents.
-func (b *bus) subscribe() (int, chan protocol.ServerMessage) {
+func (b *bus) subscribe() (int, chan protocol.ServerMessage) { return b.subscribeOpt(false, "") }
+
+func (b *bus) subscribeFor(operator string) (int, chan protocol.ServerMessage) {
+	return b.subscribeOpt(true, operator)
+}
+
+func (b *bus) subscribeOpt(filtered bool, operator string) (int, chan protocol.ServerMessage) {
 	ch := make(chan protocol.ServerMessage, 256)
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -96,18 +80,39 @@ func (b *bus) subscribe() (int, chan protocol.ServerMessage) {
 		return 0, ch
 	}
 	b.nextID++
-	b.subs[b.nextID] = &busSub{ch: ch, after: b.seq}
+	b.subs[b.nextID] = &busSub{ch: ch, after: b.seq, filtered: filtered, operator: operator}
 	return b.nextID, ch
 }
 
 func (b *bus) unsubscribe(id int) {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	delete(b.subs, id)
+	b.mu.Unlock()
 }
 
-// run delivers queued messages until shutdown. It is the only goroutine that
-// writes or closes subscriber channels.
+func (b *bus) setOperator(id int, operator string) {
+	b.mu.Lock()
+	if s := b.subs[id]; s != nil {
+		s.operator = operator
+	}
+	b.mu.Unlock()
+}
+
+func busShouldDeliver(s busSub, m protocol.ServerMessage) bool {
+	if !s.filtered {
+		return true
+	}
+	switch v := m.(type) {
+	case protocol.Snapshot:
+		return v.Operator == s.operator
+	case protocol.ConsoleOutputMsg:
+		return v.Operator == s.operator
+	case protocol.ResourceUpdate:
+		return (v.Resource != protocol.ResConsole && v.Resource != protocol.ResInteract) || v.Operator == s.operator
+	}
+	return true
+}
+
 func (b *bus) run() {
 	for {
 		b.mu.Lock()
@@ -115,32 +120,41 @@ func (b *bus) run() {
 			b.cond.Wait()
 		}
 		if b.overflow {
-			// producers outran delivery: everyone resnapshots
+			cutoff := b.overflowSeq
 			b.overflow = false
-			b.queue = nil
+			maps.DeleteFunc(b.subs, func(_ int, s *busSub) bool {
+				if s.after < cutoff {
+					close(s.ch)
+					return true
+				}
+				return false
+			})
 			b.mu.Unlock()
-			b.closeAll()
 			continue
 		}
 		if len(b.queue) == 0 {
+			for _, s := range b.subs {
+				close(s.ch)
+			}
+			clear(b.subs)
 			b.mu.Unlock()
-			b.closeAll()
 			return
 		}
 		m := b.queue[0]
+		b.queue[0] = busMsg{}
 		b.queue = b.queue[1:]
 		if len(b.queue) == 0 {
-			b.queue = nil // drop a burst's grown backing array once drained
+			b.queue = nil
 		}
-		subs := make([]*busSub, 0, len(b.subs))
+		subs := make([]busSub, 0, len(b.subs))
 		for _, s := range b.subs {
-			subs = append(subs, s)
+			subs = append(subs, *s)
 		}
 		b.mu.Unlock()
 
 		for _, s := range subs {
-			if m.seq <= s.after {
-				continue // predates the subscription; its snapshot covers it
+			if m.seq <= s.after || !busShouldDeliver(s, m.m) {
+				continue
 			}
 			select {
 			case s.ch <- m.m:
@@ -160,14 +174,5 @@ func (b *bus) drop(ch chan protocol.ServerMessage) {
 			delete(b.subs, id)
 			return
 		}
-	}
-}
-
-func (b *bus) closeAll() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for id, s := range b.subs {
-		close(s.ch)
-		delete(b.subs, id)
 	}
 }

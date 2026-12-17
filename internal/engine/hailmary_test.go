@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -22,22 +22,22 @@ type hailLaunch struct {
 func hailFake(t *testing.T) (*fakeRPC, func() []hailLaunch) {
 	t.Helper()
 	fake := stdFake()
-	fake.setList(gomsf.ModuleExploits, "modules",
+	fake.setList(msfrpc.ModuleExploits, "modules",
 		"windows/smb/a", "windows/smb/b", "multi/http/c", "linux/ssh/d")
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"hosts": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "address": "10.0.0.5", "os_name": "Windows"},
 			map[string]interface{}{"host": "10.0.0.6", "address": "10.0.0.6", "os_name": "Linux"},
 		}}, nil
 	})
-	fake.set(gomsf.DbServices, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbServices, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"services": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "port": 445, "proto": "tcp", "name": "smb"},
 			map[string]interface{}{"host": "10.0.0.6", "port": 22, "proto": "tcp", "name": "ssh"},
 		}}, nil
 	})
-	fake.set(gomsf.ModuleInfo, okModuleInfo())
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleInfo, okModuleInfo())
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"RHOSTS": map[string]interface{}{
 				"type": "string", "required": true, "desc": "The target address range",
@@ -49,7 +49,7 @@ func hailFake(t *testing.T) (*fakeRPC, func() []hailLaunch) {
 	})
 	var mu sync.Mutex
 	var executed []hailLaunch
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		executed = append(executed, hailLaunch{name: args[1].(string), options: args[2].(map[string]interface{})})
 		mu.Unlock()
@@ -160,11 +160,11 @@ func TestHailMaryPacesFailedLaunchesToo(t *testing.T) {
 	fake, _ := hailFake(t)
 	var mu sync.Mutex
 	var attempts []time.Time
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		attempts = append(attempts, time.Now())
 		mu.Unlock()
-		return nil, fmt.Errorf("%w: target immune", gomsf.ErrRPC)
+		return nil, fmt.Errorf("%w: target immune", msfrpc.ErrRPC)
 	})
 	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
 		OutputInterval: time.Hour, RefreshInterval: time.Hour, RouteInterval: time.Hour})
@@ -196,7 +196,7 @@ func TestHailMarySendsTheDiscoveredPort(t *testing.T) {
 	fake, _ := hailFake(t)
 	// SMB living on a non-standard port: the matcher must strike on 1445 and
 	// the launch must attack 1445, not the module's 445 default
-	fake.set(gomsf.DbServices, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbServices, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"services": []interface{}{
 			map[string]interface{}{"host": "10.0.0.5", "port": 1445, "proto": "tcp", "name": "smb"},
 			map[string]interface{}{"host": "10.0.0.6", "port": 2222, "proto": "tcp", "name": "ssh"},
@@ -204,7 +204,7 @@ func TestHailMarySendsTheDiscoveredPort(t *testing.T) {
 	})
 	var mu sync.Mutex
 	var executed []hailLaunch
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		executed = append(executed, hailLaunch{name: args[1].(string), options: args[2].(map[string]interface{})})
 		mu.Unlock()
@@ -256,6 +256,81 @@ func TestHailMaryRejectsUnknownHosts(t *testing.T) {
 	}
 	if _, errBody := e.Exec(context.Background(), "", "campaign.hail_mary", json.RawMessage(`{}`)); errBody == nil {
 		t.Fatal("empty host list should be bad_params")
+	}
+}
+
+func TestHailMaryRejectsConcurrentAndHandlesZeroPlannedAndAllFailed(t *testing.T) {
+	fake, _ := hailFake(t)
+	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
+		OutputInterval: time.Hour, RefreshInterval: time.Hour, RouteInterval: time.Hour})
+	t.Cleanup(e.Shutdown)
+	if err := e.Connect(context.Background(), protocol.ConnectParams{}); err != nil {
+		t.Fatalf("connect: %+v", err)
+	}
+	// Occupy OpHailMary slot -> fail fast with CodeBusy.
+	id, _, eb := e.beginOperation(protocol.OpHailMary, "alice", "default", "10.0.0.5", 0, 1)
+	if eb != nil {
+		t.Fatal(eb)
+	}
+	if _, errBody := e.Exec(context.Background(), "bob", "campaign.hail_mary",
+		json.RawMessage(`{"hosts":["10.0.0.5"]}`)); errBody == nil || errBody.Code != protocol.CodeBusy {
+		t.Fatalf("concurrent hail mary: got %+v, want busy", errBody)
+	}
+	e.finishOperation(id, protocol.OpDone, "done")
+
+	// Add host with no services -> planned == 0 completes with OpDone.
+	e.mu.Lock()
+	e.hosts = append(e.hosts, &protocol.HostState{Address: "10.0.0.99"})
+	e.mu.Unlock()
+	raw, errBody := e.Exec(context.Background(), "alice", "campaign.hail_mary",
+		json.RawMessage(`{"hosts":["10.0.0.99","10.9.9.9"]}`))
+	if errBody != nil {
+		t.Fatalf("zero-planned hail mary: %+v", errBody)
+	}
+	var p protocol.HailMaryPayload
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	if p.Planned != 0 {
+		t.Fatalf("planned = %d, want 0", p.Planned)
+	}
+	waitFor(t, func() bool {
+		for _, op := range e.State().Operations {
+			if op != nil && op.ID == p.OperationID {
+				return op.Status == protocol.OpDone && op.Target == "10.0.0.99"
+			}
+		}
+		return false
+	})
+
+	// All launches fail -> OpFailed + LevelWarn + attempted == planned.
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+		return nil, fmt.Errorf("%w: failed", msfrpc.ErrRPC)
+	})
+	raw, errBody = e.Exec(context.Background(), "alice", "campaign.hail_mary",
+		json.RawMessage(`{"hosts":["10.0.0.5"],"maxPerHost":1}`))
+	if errBody != nil {
+		t.Fatalf("failed hail mary: %+v", errBody)
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool {
+		for _, op := range e.State().Operations {
+			if op != nil && op.ID == p.OperationID {
+				return op.Status == protocol.OpFailed && op.Done == 1
+			}
+		}
+		return false
+	})
+	sawWarn := false
+	for _, ev := range e.State().Events {
+		if ev != nil && ev.Level == protocol.LevelWarn && strings.Contains(ev.Text, "0 of 1 planned launches") {
+			sawWarn = true
+		}
+	}
+	if !sawWarn {
+		t.Fatal("all-failed hail mary must emit LevelWarn")
 	}
 }
 
