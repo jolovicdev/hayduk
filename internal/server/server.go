@@ -4,20 +4,24 @@ package server
 import (
 	"compress/gzip"
 	"context"
-	"crypto/sha256"
+	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/netip"
 	"net/url"
 	"path"
+	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/gorilla/websocket"
 
@@ -25,20 +29,22 @@ import (
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
+const (
+	maxConcurrentCommands = 8
+	operatorNameLimit     = 32
+	wsReadLimit           = 8 << 20
+	wsDeadline            = 90 * time.Second
+	wsPingTimeout         = 5 * time.Second
+	assetCacheControl     = "private, max-age=31536000, immutable"
+	bcastCacheSize        = 32
+)
+
 type Options struct {
-	Version string
-	// Team marks shared-campaign mode: the browser asks for operator names
-	// and commands carry attribution.
-	Team bool
-	// DevUpstream, when set, proxies all non-API requests to a vite dev
-	// server instead of the embedded dist.
+	Version     string
+	Team        bool
 	DevUpstream string
-	// Keepalive is the websocket ping interval; tests shrink it.
-	Keepalive time.Duration
-	// Operators maps an access token to the operator name it binds. The
-	// primary token stays anonymous (the browser picks its label); the map
-	// is empty in single-operator and shared-token team mode.
-	Operators map[string]string
+	Keepalive   time.Duration
+	Operators   map[string]string
 }
 
 func (o Options) keepalive() time.Duration {
@@ -48,27 +54,6 @@ func (o Options) keepalive() time.Duration {
 	return o.Keepalive
 }
 
-// maxConcurrentCommands bounds in-flight command goroutines per socket so a
-// runaway client cannot spawn unbounded work against msfrpcd.
-const maxConcurrentCommands = 8
-
-type Server struct {
-	engine engineInterface
-	token  string
-	// cookieName is derived from the token: browser cookies are not
-	// partitioned by port, so two instances on one host with the shared
-	// name "hayduk" would keep overwriting each other's authentication.
-	cookieName string
-	// identityByToken binds per-operator tokens to names. The primary token
-	// is not in it: it leaves the operator label to the browser.
-	identityByToken map[string]string
-	secure          bool
-	opts            Options
-	ln              net.Listener
-}
-
-// engineInterface is the engine surface the server needs; *engine.Engine
-// satisfies it. Declared here so server tests can run without msfrpcd.
 type engineInterface interface {
 	State() protocol.CampaignState
 	SubscribeSnapshot() (*engine.Subscription, protocol.CampaignState)
@@ -80,59 +65,249 @@ type engineInterface interface {
 	OperatorLeave(name string)
 }
 
+type bcastEntry struct {
+	msg protocol.ServerMessage
+	pm  *websocket.PreparedMessage
+}
+
+// bcastCache keeps prepared WebSocket frames for recent shared broadcasts so
+// team fan-out marshals and frames each message once across connections.
+type bcastCache struct {
+	mu   sync.Mutex
+	ring [bcastCacheSize]bcastEntry
+	next int
+}
+
+func (bc *bcastCache) prepare(m protocol.ServerMessage) any {
+	if !isSharedBroadcast(m) {
+		return m
+	}
+	bc.mu.Lock()
+	defer bc.mu.Unlock()
+	for i := 1; i <= bcastCacheSize; i++ {
+		e := bc.ring[(bc.next-i+bcastCacheSize)%bcastCacheSize]
+		if e.pm != nil && sameBroadcast(e.msg, m) {
+			return e.pm
+		}
+	}
+	data, err := json.Marshal(m)
+	if err != nil {
+		return m
+	}
+	pm, err := websocket.NewPreparedMessage(websocket.TextMessage, data)
+	if err != nil {
+		return m
+	}
+	bc.ring[bc.next] = bcastEntry{msg: m, pm: pm}
+	bc.next = (bc.next + 1) % bcastCacheSize
+	return pm
+}
+
+func isSharedBroadcast(m protocol.ServerMessage) bool {
+	switch v := m.(type) {
+	case protocol.EventMsg, protocol.SessionOutputMsg:
+		return true
+	case protocol.ResourceUpdate:
+		return v.Resource != protocol.ResConsole && v.Resource != protocol.ResInteract
+	}
+	return false
+}
+
+func sameBroadcast(a, b protocol.ServerMessage) bool {
+	switch av := a.(type) {
+	case protocol.EventMsg:
+		bv, ok := b.(protocol.EventMsg)
+		return ok && av == bv
+	case protocol.SessionOutputMsg:
+		bv, ok := b.(protocol.SessionOutputMsg)
+		return ok && av == bv
+	case protocol.ResourceUpdate:
+		bv, ok := b.(protocol.ResourceUpdate)
+		if !ok || av.Resource != bv.Resource {
+			return false
+		}
+		switch av.Resource {
+		case protocol.ResConnection:
+			if av.Connection == nil || bv.Connection == nil {
+				return av.Connection == bv.Connection
+			}
+			return *av.Connection == *bv.Connection
+		case protocol.ResModules:
+			return av.Modules == bv.Modules
+		case protocol.ResHosts:
+			return sameSlice(av.Hosts, bv.Hosts)
+		case protocol.ResServices:
+			return sameSlice(av.Services, bv.Services)
+		case protocol.ResSessions:
+			return sameMap(av.Sessions, bv.Sessions)
+		case protocol.ResJobs:
+			return sameMap(av.Jobs, bv.Jobs)
+		case protocol.ResRoutes:
+			return sameSlice(av.Routes, bv.Routes)
+		case protocol.ResCreds:
+			return sameSlice(av.Creds, bv.Creds)
+		case protocol.ResLoot:
+			return sameSlice(av.Loot, bv.Loot)
+		case protocol.ResModuleRanks:
+			return sameMap(av.ModuleRanks, bv.ModuleRanks)
+		case protocol.ResOperators:
+			return sameSlice(av.Operators, bv.Operators)
+		case protocol.ResOperations:
+			return sameSlice(av.Operations, bv.Operations)
+		case protocol.ResListeners:
+			return sameSlice(av.Listeners, bv.Listeners)
+		}
+	}
+	return false
+}
+
+func sameSlice[T any](a, b []T) bool {
+	return (a == nil) == (b == nil) && len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0])
+}
+
+func sameMap[K comparable, V any](a, b map[K]V) bool {
+	return (a == nil) == (b == nil) && len(a) == len(b) && (len(a) == 0 || reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer())
+}
+
+type Server struct {
+	engine          engineInterface
+	token           string
+	cookieName      string
+	identityByToken map[string]string
+	reservedNames   map[string]bool
+	opts            Options
+
+	staticHandler http.Handler
+	gzipPool      sync.Pool
+	devProxy      *httputil.ReverseProxy
+	bcast         bcastCache
+
+	mu      sync.Mutex
+	secure  bool
+	ln      net.Listener
+	httpSrv *http.Server
+	conns   map[*wsConn]struct{}
+	closed  bool
+}
+
 func New(e *engine.Engine, token string, opts Options) *Server {
-	sum := sha256.Sum256([]byte(token))
+	// Random per-instance cookie name avoids cross-port collisions on one host
+	// and avoids a constant name when token is empty (bound-operator mode).
+	var cb [6]byte
+	if _, err := rand.Read(cb[:]); err != nil {
+		panic("server: cannot generate cookie name: " + err.Error())
+	}
+	cookieName := "hayduk-" + hex.EncodeToString(cb[:])
+
 	identities := make(map[string]string, len(opts.Operators))
+	reserved := make(map[string]bool, len(opts.Operators))
 	for tok, name := range opts.Operators {
 		if tok != "" && name != "" {
 			identities[tok] = name
+			reserved[name] = true
 		}
 	}
-	return &Server{
-		engine: e, token: token, opts: opts,
-		cookieName:      "hayduk-" + hex.EncodeToString(sum[:6]),
+
+	s := &Server{
+		engine:          e,
+		token:           token,
+		cookieName:      cookieName,
 		identityByToken: identities,
+		reservedNames:   reserved,
+		opts:            opts,
+		staticHandler:   http.FileServerFS(distFileSystem()),
+		gzipPool:        sync.Pool{New: func() any { return gzip.NewWriter(io.Discard) }},
+		conns:           make(map[*wsConn]struct{}),
 	}
+	if opts.DevUpstream != "" {
+		if target, err := url.Parse(opts.DevUpstream); err == nil && (target.Scheme == "http" || target.Scheme == "https") && target.Host != "" {
+			s.devProxy = &httputil.ReverseProxy{
+				Rewrite: func(pr *httputil.ProxyRequest) {
+					pr.SetURL(target)
+					stripCookie(pr.Out, s.cookieName)
+				},
+				FlushInterval: -1,
+				ErrorHandler: func(w http.ResponseWriter, _ *http.Request, _ error) {
+					http.Error(w, "dev server unreachable", http.StatusBadGateway)
+				},
+			}
+		}
+	}
+	return s
 }
 
-func (s *Server) Listen(addr string) (string, error) {
-	ln, err := net.Listen("tcp", addr)
+func (s *Server) listen(addr, scheme string, wrap func(net.Listener) net.Listener, secure bool) (string, error) {
+	raw, err := net.Listen("tcp", addr)
 	if err != nil {
 		return "", err
 	}
-	s.ln = ln
-	go http.Serve(ln, s.Handler())
-	return "http://" + advertiseAddr(ln.Addr().String()), nil
+	ln := raw
+	if wrap != nil {
+		ln = wrap(raw)
+	}
+	srv := &http.Server{
+		Handler:           s.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	}
+	s.mu.Lock()
+	s.secure, s.ln, s.httpSrv = secure, ln, srv
+	s.mu.Unlock()
+	go srv.Serve(ln)
+	return scheme + "://" + advertiseAddr(raw.Addr().String()), nil
 }
 
-// ListenTLS serves the UI over TLS with the given certificate and key. The
-// cookie becomes Secure; the advertised URL uses https (and therefore wss for
-// the socket). The key pair is loaded before binding so a bad certificate
-// fails at startup, not on the first browser.
+func (s *Server) Listen(addr string) (string, error) {
+	return s.listen(addr, "http", nil, false)
+}
+
 func (s *Server) ListenTLS(addr, certFile, keyFile string) (string, error) {
 	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 	if err != nil {
 		return "", err
 	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return "", err
-	}
-	tlsLn := tls.NewListener(ln, &tls.Config{
-		Certificates: []tls.Certificate{cert},
-		MinVersion:   tls.VersionTLS12,
-	})
-	s.ln = tlsLn
-	s.secure = true
-	go http.Serve(tlsLn, s.Handler())
-	return "https://" + advertiseAddr(ln.Addr().String()), nil
+	cfg := &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+	return s.listen(addr, "https", func(ln net.Listener) net.Listener { return tls.NewListener(ln, cfg) }, true)
 }
 
-// advertiseAddr rewrites an unspecified bind (0.0.0.0, [::]) into the
-// loopback address a browser can actually open: a wildcard is not a
-// destination, and printing one hands the operator a dead URL. A specific
-// address is advertised verbatim. (An IPv6 wildcard listener is dual-stack,
-// so the IPv4 loopback reaches it.)
+func (s *Server) Addr() net.Addr {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ln == nil {
+		return nil
+	}
+	return s.ln.Addr()
+}
+
+func (s *Server) isSecure() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.secure
+}
+
+func (s *Server) connCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
+func (s *Server) trackConn(c *wsConn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[c] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(c *wsConn) {
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+}
+
 func advertiseAddr(addr string) string {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -145,8 +320,21 @@ func advertiseAddr(addr string) string {
 }
 
 func (s *Server) Close() {
-	if s.ln != nil {
-		s.ln.Close()
+	s.mu.Lock()
+	s.closed = true
+	srv, ln, conns := s.httpSrv, s.ln, s.conns
+	s.conns = make(map[*wsConn]struct{})
+	s.mu.Unlock()
+
+	for c := range conns {
+		c.close()
+	}
+	if srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	} else if ln != nil {
+		_ = ln.Close()
 	}
 }
 
@@ -157,21 +345,12 @@ func (s *Server) Handler() http.Handler {
 	return s.securityHeaders(mux)
 }
 
-// securityHeaders hardens every response: no framing, no MIME sniffing, no
-// referrer leakage, and a CSP that only admits this origin (plus the dev
-// server's inline transforms when proxying to Vite).
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	script := "'self'"
 	if s.opts.DevUpstream != "" {
 		script = "'self' 'unsafe-inline' 'unsafe-eval'"
 	}
-	csp := "default-src 'self'; " +
-		"script-src " + script + "; " +
-		"style-src 'self' 'unsafe-inline'; " +
-		"img-src 'self' data:; " +
-		"font-src 'self'; " +
-		"connect-src 'self' ws: wss:; " +
-		"object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+	csp := "default-src 'self'; script-src " + script + "; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		h.Set("Content-Security-Policy", csp)
@@ -183,16 +362,14 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// guard enforces the one-time token: any hit with a valid ?token= sets (or
-// refreshes) the cookie and redirects to the bare path so the secret never
-// lingers in browser history or the address bar; later hits need the cookie.
 func (s *Server) guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if token := r.URL.Query().Get("token"); token != "" {
 			if _, ok := s.tokenIdentity(token); ok {
+				w.Header().Set("Cache-Control", "no-store")
 				http.SetCookie(w, &http.Cookie{
 					Name: s.cookieName, Value: token, Path: "/",
-					HttpOnly: true, Secure: s.secure, SameSite: http.SameSiteLaxMode,
+					HttpOnly: true, Secure: s.isSecure(), SameSite: http.SameSiteLaxMode,
 				})
 				http.Redirect(w, r, "/", http.StatusFound)
 				return
@@ -202,26 +379,24 @@ func (s *Server) guard(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "hayduk: invalid or missing token", http.StatusForbidden)
 	})
 }
 
-// tokenIdentity resolves an access token using constant-time comparisons.
-// The boolean says the token is valid; the name is empty for the shared
-// primary token, whose operator label the browser chooses.
 func (s *Server) tokenIdentity(token string) (string, bool) {
 	if token == "" {
 		return "", false
 	}
-	if subtle.ConstantTimeCompare([]byte(token), []byte(s.token)) == 1 {
+	tb := []byte(token)
+	if s.token != "" && subtle.ConstantTimeCompare(tb, []byte(s.token)) == 1 {
 		return "", true
 	}
 	var matched string
 	found := false
 	for tok, name := range s.identityByToken {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(tok)) == 1 {
-			matched = name
-			found = true
+		if subtle.ConstantTimeCompare(tb, []byte(tok)) == 1 {
+			matched, found = name, true
 		}
 	}
 	return matched, found
@@ -238,41 +413,75 @@ func (s *Server) authorizedToken(r *http.Request) (string, bool) {
 	return ck.Value, true
 }
 
-func (s *Server) authorized(r *http.Request) bool {
-	_, ok := s.authorizedToken(r)
-	return ok
-}
-
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if s.opts.DevUpstream != "" {
-		s.devProxy(w, r)
+		if s.devProxy == nil {
+			http.Error(w, "bad dev upstream", http.StatusInternalServerError)
+			return
+		}
+		s.devProxy.ServeHTTP(w, r)
 		return
 	}
-	// Hashed build assets are immutable: a browser may keep them forever.
-	// Everything else - index.html, favicon - revalidates so a new binary's
-	// UI is picked up on the next load.
-	if strings.HasPrefix(r.URL.Path, "/assets/") {
-		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-	} else {
+	isAsset := strings.HasPrefix(r.URL.Path, "/assets/")
+	if !isAsset {
 		w.Header().Set("Cache-Control", "no-cache")
 	}
 	w.Header().Add("Vary", "Accept-Encoding")
-	if r.Method == http.MethodGet &&
-		strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") &&
-		gzipCompressible(r.URL.Path) {
-		gz := &gzipResponseWriter{ResponseWriter: w, gw: gzip.NewWriter(w)}
-		defer gz.Close()
-		http.FileServerFS(distFileSystem()).ServeHTTP(gz, r)
+	useGzip := r.Method == http.MethodGet &&
+		r.Header.Get("Range") == "" &&
+		acceptsGzip(r.Header.Get("Accept-Encoding")) &&
+		gzipCompressible(r.URL.Path)
+	if !useGzip && !isAsset {
+		s.staticHandler.ServeHTTP(w, r)
 		return
 	}
-	http.FileServerFS(distFileSystem()).ServeHTTP(w, r)
+	sw := &gzipResponseWriter{ResponseWriter: w, isAsset: isAsset}
+	if useGzip {
+		gw := s.gzipPool.Get().(*gzip.Writer)
+		gw.Reset(w)
+		defer func() {
+			gw.Reset(io.Discard)
+			s.gzipPool.Put(gw)
+		}()
+		sw.gw = gw
+		defer sw.Close()
+	}
+	s.staticHandler.ServeHTTP(sw, r)
 }
 
-// gzipCompressible reports whether the static file at p is worth a gzip pass;
-// the woff2 fonts are deflate-compressed already and gain nothing from another.
+func acceptsGzip(header string) bool {
+	gzipQ, wildQ := -1.0, -1.0
+	for part := range strings.SplitSeq(header, ",") {
+		enc, params, _ := strings.Cut(strings.TrimSpace(part), ";")
+		enc = strings.ToLower(strings.TrimSpace(enc))
+		if enc != "gzip" && enc != "*" {
+			continue
+		}
+		q := 1.0
+		for param := range strings.SplitSeq(params, ";") {
+			if k, v, ok := strings.Cut(param, "="); ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+				if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && parsed >= 0 && parsed <= 1 {
+					q = parsed
+				} else {
+					q = 0
+				}
+			}
+		}
+		if enc == "gzip" {
+			gzipQ = q
+		} else {
+			wildQ = q
+		}
+	}
+	if gzipQ >= 0 {
+		return gzipQ > 0
+	}
+	return wildQ > 0
+}
+
 func gzipCompressible(p string) bool {
 	if p == "/" {
-		return true // serves index.html
+		return true
 	}
 	switch path.Ext(p) {
 	case ".html", ".js", ".mjs", ".css", ".svg", ".json", ".txt", ".webmanifest", ".map":
@@ -281,100 +490,110 @@ func gzipCompressible(p string) bool {
 	return false
 }
 
-// gzipResponseWriter streams the file server's reply through gzip. The
-// compressed length is unknown up front, so ServeContent's Content-Length is
-// dropped and Go falls back to chunked transfer. Bodyless statuses (304, 204)
-// pass through untouched - they must not grow a gzip trailer.
+// gzipResponseWriter applies immutable asset caching and gzip encoding only on
+// 200 OK so 206, 301, 304, 204, and 404 responses pass through untouched.
 type gzipResponseWriter struct {
 	http.ResponseWriter
 	gw          *gzip.Writer
+	isAsset     bool
 	wroteHeader bool
 	wroteGzip   bool
 }
 
-func (g *gzipResponseWriter) WriteHeader(code int) {
-	if g.wroteHeader {
+func (w *gzipResponseWriter) WriteHeader(code int) {
+	if w.wroteHeader {
 		return
 	}
-	g.wroteHeader = true
-	if code != http.StatusNotModified && code != http.StatusNoContent {
-		h := g.Header()
-		h.Del("Content-Length")
-		h.Set("Content-Encoding", "gzip")
-		g.wroteGzip = true
-	}
-	g.ResponseWriter.WriteHeader(code)
-}
-
-func (g *gzipResponseWriter) Write(b []byte) (int, error) {
-	if !g.wroteHeader {
-		g.WriteHeader(http.StatusOK)
-	}
-	if !g.wroteGzip {
-		return g.ResponseWriter.Write(b) // headers already went out plain
-	}
-	return g.gw.Write(b)
-}
-
-func (g *gzipResponseWriter) Close() {
-	if g.wroteGzip {
-		g.gw.Close() // flushes the gzip trailer
-	}
-}
-
-func (s *Server) devProxy(w http.ResponseWriter, r *http.Request) {
-	target, err := url.Parse(s.opts.DevUpstream)
-	if err != nil {
-		http.Error(w, "bad dev upstream", http.StatusInternalServerError)
-		return
-	}
-	proxy := httputil.NewSingleHostReverseProxy(target)
-	proxy.FlushInterval = -1 // stream hmr updates
-	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		http.Error(w, "dev server unreachable: "+err.Error(), http.StatusBadGateway)
-	}
-	proxy.ServeHTTP(w, r)
-}
-
-var upgrader = websocket.Upgrader{
-	ReadBufferSize:  4096,
-	WriteBufferSize: 4096,
-	CheckOrigin: func(r *http.Request) bool {
-		origin := r.Header.Get("Origin")
-		if origin == "" {
-			return false
+	w.wroteHeader = true
+	if code == http.StatusOK {
+		h := w.Header()
+		if w.isAsset {
+			h.Set("Cache-Control", assetCacheControl)
 		}
-		u, err := url.Parse(origin)
-		return err == nil && u.Host == r.Host
-	},
+		if w.gw != nil {
+			h.Del("Content-Length")
+			h.Set("Content-Encoding", "gzip")
+			w.wroteGzip = true
+		}
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *gzipResponseWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.wroteGzip {
+		return w.gw.Write(b)
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+func (w *gzipResponseWriter) Close() {
+	if w.wroteGzip {
+		w.gw.Close()
+	}
+}
+
+func (w *gzipResponseWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func stripCookie(r *http.Request, name string) {
+	cookies := r.Cookies()
+	if len(cookies) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(cookies))
+	for _, ck := range cookies {
+		if ck.Name != name {
+			kept = append(kept, ck.String())
+		}
+	}
+	if len(kept) == 0 {
+		r.Header.Del("Cookie")
+	} else {
+		r.Header.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+func (s *Server) checkOrigin(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	want := "http"
+	if r.TLS != nil || s.isSecure() {
+		want = "https"
+	}
+	return strings.EqualFold(u.Scheme, want) && strings.EqualFold(u.Host, r.Host)
 }
 
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	token, ok := s.authorizedToken(r)
 	if !ok {
+		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "unauthorized", http.StatusForbidden)
 		return
 	}
+	upgrader := websocket.Upgrader{ReadBufferSize: 4096, WriteBufferSize: 4096, CheckOrigin: s.checkOrigin}
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		return
 	}
-	// A per-operator token fixes the identity for this socket; the shared
-	// token leaves the name empty and the browser supplies it.
 	bound, _ := s.tokenIdentity(token)
 	go s.serveConn(conn, bound)
 }
 
 type wsConn struct {
-	conn   *websocket.Conn
-	out    chan any
-	done   chan struct{} // closed with out; ends the pump without waiting for the bus
-	cancel context.CancelFunc
-	mu     sync.Mutex
-	closed bool
-	// operator is the name this socket joined under; the pump uses it to
-	// keep personal resources (console, interact, snapshots) scoped to
-	// this socket's operator. Guarded by mu.
+	conn     *websocket.Conn
+	out      chan any
+	done     chan struct{}
+	cancel   context.CancelFunc
+	mu       sync.Mutex
+	closed   bool
 	operator string
 	wg       sync.WaitGroup
 }
@@ -391,10 +610,6 @@ func (c *wsConn) getOperator() string {
 	return c.operator
 }
 
-// messageFor reports whether a broadcast belongs to this socket's operator.
-// Shared resources (events, sessions, hosts, ...) pass for everyone; the
-// personal ones - console and interact updates, console output, snapshots -
-// carry the operator they describe and reach only that operator's sockets.
 func messageFor(operator string, m protocol.ServerMessage) bool {
 	switch v := m.(type) {
 	case protocol.Snapshot:
@@ -409,16 +624,12 @@ func messageFor(operator string, m protocol.ServerMessage) bool {
 	return true
 }
 
-// operatorNameLimit bounds a joined name; names are labels on a trusted
-// network, not identities, but they render in every operator's event log.
-const operatorNameLimit = 32
-
 func validOperatorName(name string) bool {
 	if name == "" || len([]rune(name)) > operatorNameLimit {
 		return false
 	}
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || !unicode.IsPrint(r) {
 			return false
 		}
 	}
@@ -427,8 +638,8 @@ func validOperatorName(name string) bool {
 
 func (c *wsConn) close() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.closeLocked()
+	c.mu.Unlock()
 }
 
 func (c *wsConn) closeLocked() {
@@ -439,12 +650,13 @@ func (c *wsConn) closeLocked() {
 	close(c.out)
 	close(c.done)
 	if c.cancel != nil {
-		c.cancel() // command contexts die with the socket
+		c.cancel()
+	}
+	if c.conn != nil {
+		_ = c.conn.Close()
 	}
 }
 
-// send is the only writer feeder. Holding mu across the channel send makes
-// close and send mutually exclusive, so nothing can send on a closed channel.
 func (c *wsConn) send(m any) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -454,48 +666,61 @@ func (c *wsConn) send(m any) {
 	select {
 	case c.out <- m:
 	default:
-		// writer stalled; drop the connection (client resnapshots)
 		c.closeLocked()
 	}
 }
 
 func (c *wsConn) ping() bool {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
+	closed := c.closed
+	c.mu.Unlock()
+	if closed {
 		return false
 	}
-	return c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(5*time.Second)) == nil
+	return c.conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(wsPingTimeout)) == nil
 }
 
 func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 	cmdCtx, cmdCancel := context.WithCancel(context.Background())
 	c := &wsConn{conn: conn, out: make(chan any, 256), done: make(chan struct{}), cancel: cmdCancel}
+	if !s.trackConn(c) {
+		cmdCancel()
+		_ = conn.Close()
+		return
+	}
+	defer s.untrackConn(c)
 
 	hello := protocol.NewHello(s.opts.Version, s.opts.Team)
 	hello.Identity = bound
 	c.send(hello)
 
-	// writer: single goroutine owns conn writes; a write that stalls longer
-	// than the deadline kills the connection instead of freezing every
-	// downstream broadcast
+	// Writer goroutine owns all frame writes.
 	c.wg.Add(1)
 	go func() {
 		defer c.wg.Done()
 		for m := range c.out {
-			conn.SetWriteDeadline(time.Now().Add(30 * time.Second))
-			if err := conn.WriteJSON(m); err != nil {
+			conn.SetWriteDeadline(time.Now().Add(wsDeadline))
+			var err error
+			if pm, ok := m.(*websocket.PreparedMessage); ok {
+				err = conn.WritePreparedMessage(pm)
+			} else {
+				err = conn.WriteJSON(m)
+			}
+			if err != nil {
 				c.close()
 				return
 			}
 		}
 	}()
 
-	// pump engine broadcasts into out, keeping only what belongs to this
-	// socket's operator: shared resources reach everyone, personal ones
-	// (console, interact, snapshots) reach their owner alone.
 	startPump := func(sub *engine.Subscription) {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
 		c.wg.Add(1)
+		c.mu.Unlock()
 		go func() {
 			defer c.wg.Done()
 			defer c.close()
@@ -503,10 +728,14 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 				select {
 				case m, ok := <-sub.C():
 					if !ok {
-						return // bus dropped us; the client resnapshots
+						return
 					}
 					if messageFor(c.getOperator(), m) {
-						c.send(m)
+						if s.connCount() > 1 {
+							c.send(s.bcast.prepare(m))
+						} else {
+							c.send(m)
+						}
 					}
 				case <-c.done:
 					return
@@ -515,8 +744,10 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 		}()
 	}
 
-	// reader
+	// Reader goroutine handles subscription, operator registration, and commands.
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
 		defer c.close()
 		operator := ""
 		var sub *engine.Subscription
@@ -529,24 +760,12 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 			}
 		}()
 
-		// The subscription and the snapshot come out of one engine-lock
-		// hold: broadcasts already folded into the snapshot are suppressed
-		// for this socket by the bus, and everything sent after lands in
-		// order behind it. Neither side of the handshake can starve the
-		// other - subscribing alone would replay pre-snapshot messages
-		// (reverting newer state), snapshotting alone would drop updates
-		// that land in between. Single mode subscribes at once under the
-		// local "" operator; team mode on the first join, so the snapshot
-		// carries the joined operator's console and interact state.
 		subscribe := func(name string) {
 			var snap protocol.CampaignState
 			sub, snap = s.engine.SubscribeSnapshotFor(name)
 			c.send(protocol.NewSnapshotFor(name, snap))
 			startPump(sub)
 		}
-		// register moves presence to a name and hands the socket that
-		// name's personal state: a full snapshot on the first join, the
-		// console and interact resources on a rename.
 		register := func(name string) {
 			if name == operator {
 				return
@@ -556,6 +775,9 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 			}
 			operator = name
 			c.setOperator(name)
+			if sub != nil {
+				sub.SetOperator(name)
+			}
 			s.engine.OperatorJoin(name)
 			if sub == nil {
 				subscribe(name)
@@ -568,81 +790,92 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 		if !s.opts.Team {
 			subscribe("")
 		} else if bound != "" {
-			// A bound per-operator token registers and snapshots immediately
-			// under its fixed identity.
 			register(bound)
 		}
 
-		conn.SetReadLimit(1 << 20)
-		conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+		conn.SetReadLimit(wsReadLimit)
+		conn.SetReadDeadline(time.Now().Add(wsDeadline))
 		conn.SetPongHandler(func(string) error {
-			conn.SetReadDeadline(time.Now().Add(90 * time.Second))
+			conn.SetReadDeadline(time.Now().Add(wsDeadline))
 			return nil
 		})
 		sem := make(chan struct{}, maxConcurrentCommands)
-		for {
-			var msg protocol.ClientMessage
-			if err := conn.ReadJSON(&msg); err != nil {
-				return
-			}
-			conn.SetReadDeadline(time.Now().Add(90 * time.Second))
-			if msg.Type != protocol.KindCommand {
-				continue
-			}
-			name := strings.TrimSpace(msg.Operator)
-			if msg.Method == protocol.MethodOperatorJoin {
-				// explicit presence registration; a join or rename must
-				// not wait for the next command to carry the name. A bound
-				// token's identity is fixed by the server.
-				if bound != "" {
-					c.send(protocol.OKResponse(msg.ID, nil))
-					continue
-				}
-				if !validOperatorName(name) {
-					c.send(protocol.ErrorResponse(msg.ID, protocol.CodeBadParams,
-						"operator name must be 1-32 printable characters"))
-					continue
-				}
-				register(name)
-				c.send(protocol.OKResponse(msg.ID, nil))
-				continue
-			}
-			if bound == "" {
-				if s.opts.Team && operator == "" {
-					// team commands need an identity: attribution and the
-					// personal console both ride on the joined name
-					if !validOperatorName(name) {
-						c.send(protocol.ErrorResponse(msg.ID, protocol.CodeBadParams,
-							"choose an operator name first"))
-						continue
-					}
-					register(name)
-				} else if name != "" && name != operator && validOperatorName(name) {
-					// a renamed operator (team mode identity switch) moves
-					// presence and attribution; only the current name lingers
-					register(name)
-				}
-			}
-			op := operator
-			select {
-			case sem <- struct{}{}:
-			case <-cmdCtx.Done():
-				return
-			}
-			go func(m protocol.ClientMessage) {
-				defer func() { <-sem }()
+		ctrlSem := make(chan struct{}, 4)
+		execCmd := func(m protocol.ClientMessage, op string, release func()) {
+			go func() {
+				defer release()
 				data, errBody := s.engine.Exec(cmdCtx, op, m.Method, m.Params)
 				if errBody != nil {
 					c.send(protocol.ErrorResponse(m.ID, errBody.Code, errBody.Message))
 					return
 				}
 				c.send(protocol.OKResponse(m.ID, json.RawMessage(data)))
-			}(msg)
+			}()
+		}
+
+		for {
+			var msg protocol.ClientMessage
+			if err := conn.ReadJSON(&msg); err != nil {
+				return
+			}
+			conn.SetReadDeadline(time.Now().Add(wsDeadline))
+			if msg.Type != protocol.KindCommand {
+				continue
+			}
+			name := strings.TrimSpace(msg.Operator)
+			checkName := func(invalidMsg string) bool {
+				if !validOperatorName(name) {
+					c.send(protocol.ErrorResponse(msg.ID, protocol.CodeBadParams, invalidMsg))
+					return false
+				}
+				if s.reservedNames[name] {
+					c.send(protocol.ErrorResponse(msg.ID, protocol.CodeBadParams, "operator name is reserved"))
+					return false
+				}
+				return true
+			}
+			if msg.Method == protocol.MethodOperatorJoin {
+				if !s.opts.Team || bound != "" {
+					c.send(protocol.OKResponse(msg.ID, nil))
+					continue
+				}
+				if !checkName("operator name must be 1-32 printable characters") {
+					continue
+				}
+				register(name)
+				c.send(protocol.OKResponse(msg.ID, nil))
+				continue
+			}
+			if s.opts.Team && bound == "" {
+				if operator == "" {
+					if !checkName("choose an operator name first") {
+						continue
+					}
+					register(name)
+				} else if name != "" && name != operator {
+					if !checkName("operator name must be 1-32 printable characters") {
+						continue
+					}
+					register(name)
+				}
+			}
+			slot := sem
+			if msg.Method == protocol.MethodOperationsCancel || msg.Method == protocol.MethodDisconnect {
+				slot = ctrlSem
+			}
+			select {
+			case slot <- struct{}{}:
+				execCmd(msg, operator, func() { <-slot })
+			default:
+				c.send(protocol.ErrorResponse(msg.ID, protocol.CodeBusy, "too many concurrent commands"))
+			}
 		}
 	}()
 
-	// keepalive
+	// Keepalive goroutine drops dead links so parked command contexts cancel.
+	c.wg.Add(1)
 	go func() {
+		defer c.wg.Done()
 		ticker := time.NewTicker(s.opts.keepalive())
 		defer ticker.Stop()
 		for {
@@ -651,9 +884,6 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 				return
 			case <-ticker.C:
 				if !c.ping() {
-					// a dead link must close the connection, not just stop
-					// the keepalive: closing also cancels the command
-					// contexts, the only thing that frees a parked reader
 					c.close()
 					return
 				}
@@ -663,5 +893,5 @@ func (s *Server) serveConn(conn *websocket.Conn, bound string) {
 
 	c.wg.Wait()
 	cmdCancel()
-	conn.Close()
+	_ = conn.Close()
 }

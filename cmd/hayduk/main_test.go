@@ -19,6 +19,7 @@ func TestLoopbackOnly(t *testing.T) {
 		{"127.255.0.1", true},
 		{"::1", true},
 		{"::1%lo", true}, // scoped loopback: ParseIP rejects it, Listen binds it
+		{"::ffff:127.0.0.1", true},
 		{"fe80::1%eth0", false},
 		{"localhost", true},
 		{"", false}, // wildcard bind: every interface
@@ -193,5 +194,67 @@ func TestLoadOperatorTokensValidationAndNoSecretLeak(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("%s: error message leaked secret token: %v", tc.name, err)
 		}
+	}
+}
+
+func TestValidOperatorTokenCookieAndURLSafe(t *testing.T) {
+	valid := []string{
+		"0123456789abcdef",
+		"0123456789abcdef==",
+		"AbCdEf_0123-4567~.!$",
+	}
+	for _, tok := range valid {
+		if !validOperatorToken(tok) {
+			t.Errorf("validOperatorToken(%q) = false, want true", tok)
+		}
+	}
+	invalid := []string{
+		"short-token",
+		"0123456789abcd\"f",
+		"0123456789abcd;f",
+		"0123456789abcd\\f",
+		"0123456789abcd,f",
+		"0123456789abcd+f",
+		"0123456789abcd&f",
+		"0123456789abcd#f",
+		"0123456789abcd%f",
+		"0123456789abcd?f",
+		"0123456789abcd f",
+		"0123456789abcd\nf",
+		"0123456789abcdé",
+	}
+	for _, tok := range invalid {
+		if validOperatorToken(tok) {
+			t.Errorf("validOperatorToken(%q) = true, want false", tok)
+		}
+	}
+}
+
+func TestValidateTeamListenAndIP(t *testing.T) {
+	reject := []string{
+		":8787",
+		"0:8787",
+		"0.0.0.0:8787",
+		"[::]:8787",
+		"127.0.0.1:8787",
+		"[::1]:8787",
+		"localhost:8787",
+	}
+	for _, addr := range reject {
+		if err := validateTeamListen(addr); err == nil {
+			t.Errorf("validateTeamListen(%q) = nil, want error", addr)
+		}
+	}
+	accept := []string{
+		"192.0.2.10:8787",
+		"192.168.1.10:8787",
+	}
+	for _, addr := range accept {
+		if err := validateTeamListen(addr); err != nil {
+			t.Errorf("validateTeamListen(%q) = %v, want nil", addr, err)
+		}
+	}
+	if err := validateTeamIP(nil); err == nil {
+		t.Error("validateTeamIP(nil) = nil, want error")
 	}
 }

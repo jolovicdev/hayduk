@@ -283,8 +283,8 @@ func TestStaticCacheHeadersAndGzip(t *testing.T) {
 		t.Fatalf("no built js in the embedded dist: %v %v", matches, err)
 	}
 	asset := get("/"+matches[0], true)
-	if cc := asset.Header.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
-		t.Fatalf("asset cache-control %q, want immutable", cc)
+	if cc := asset.Header.Get("Cache-Control"); cc != "private, max-age=31536000, immutable" {
+		t.Fatalf("asset cache-control %q, want private immutable", cc)
 	}
 	if ce := asset.Header.Get("Content-Encoding"); ce != "gzip" {
 		t.Fatalf("asset content-encoding %q, want gzip", ce)
@@ -354,10 +354,9 @@ func (b *blockingRPC) Call(ctx context.Context, method msfrpc.Method, args ...in
 }
 
 func TestOperatorRenameOverWS(t *testing.T) {
-	s, _, wsURL := testServer(t)
+	s, wsURL := testTeamServer(t)
 	c := dialWS(t, s, wsURL, "testtoken")
 	readMsg(t, c) // hello
-	readMsg(t, c) // snapshot
 
 	send := func(operator string) {
 		if err := c.WriteJSON(protocol.ClientMessage{
@@ -540,9 +539,28 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 	for i := int64(1); i <= maxConcurrentCommands; i++ {
 		send(i)
 	}
-	// the ninth parks the reader on the semaphore; nothing else is left to
-	// notice the dead link
+	// the ninth command must fail fast with CodeBusy instead of parking the reader
 	send(maxConcurrentCommands + 1)
+	busyResp := readUntilResponse(t, c, maxConcurrentCommands+1)
+	if busyResp["ok"] != false {
+		t.Fatalf("9th command unexpectedly succeeded: %+v", busyResp)
+	}
+	if errObj, _ := busyResp["error"].(map[string]any); errObj["code"] != protocol.CodeBusy {
+		t.Fatalf("9th command error = %+v, want %q", busyResp["error"], protocol.CodeBusy)
+	}
+
+	// operations.cancel must bypass the full semaphore
+	if err := c.WriteJSON(protocol.ClientMessage{
+		Type: protocol.KindCommand, ID: maxConcurrentCommands + 2, Method: protocol.MethodOperationsCancel,
+		Params: json.RawMessage(`{"id":"missing"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cancelResp := readUntilResponse(t, c, maxConcurrentCommands+2)
+	if errObj, _ := cancelResp["error"].(map[string]any); errObj != nil && errObj["code"] == protocol.CodeBusy {
+		t.Fatalf("operations.cancel was blocked by sem: %+v", cancelResp)
+	}
+
 	deadline := time.After(5 * time.Second)
 	for i := 0; i < maxConcurrentCommands; i++ {
 		select {
@@ -551,7 +569,6 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 			t.Fatalf("only %d of %d commands reached the rpc layer", i, maxConcurrentCommands)
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // let the reader park on the ninth send
 
 	c.UnderlyingConn().Close() // kill the tcp link; no close handshake
 
@@ -570,10 +587,9 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 }
 
 func TestOperatorJoinOverWS(t *testing.T) {
-	s, _, wsURL := testServer(t)
+	s, wsURL := testTeamServer(t)
 	c := dialWS(t, s, wsURL, "testtoken")
 	readMsg(t, c) // hello
-	readMsg(t, c) // snapshot
 
 	if err := c.WriteJSON(protocol.ClientMessage{
 		Type: protocol.KindCommand, ID: 9, Method: "db.refresh", Operator: "dana",
@@ -639,10 +655,9 @@ func TestInstancesDoNotOverwriteAuthCookies(t *testing.T) {
 // operator.join registers presence without a preceding campaign command;
 // a rename moves the entry instead of adding one.
 func TestOperatorJoinCommandRegistersPresence(t *testing.T) {
-	s, _, wsURL := testServer(t)
+	s, wsURL := testTeamServer(t)
 	c := dialWS(t, s, wsURL, "testtoken")
 	readMsg(t, c) // hello
-	readMsg(t, c) // snapshot
 
 	send := func(id int64, operator string) {
 		if err := c.WriteJSON(protocol.ClientMessage{
