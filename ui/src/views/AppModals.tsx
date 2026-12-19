@@ -1,5 +1,4 @@
-import { Show, createSignal } from "solid-js";
-import type { ConnectionState, SessionState } from "../protocol/types";
+import { Match, Show, Switch, createSignal } from "solid-js";
 import { CommandPalette } from "../components/CommandPalette";
 import { Modal } from "../components/modal";
 import { HaydukMark } from "../components/mark";
@@ -11,11 +10,60 @@ import { LoginDialog } from "./LoginDialog";
 import { FindAttacksDialog } from "./FindAttacksDialog";
 import { HailMaryDialog } from "./HailMaryDialog";
 import { BruteDialog } from "./BruteDialog";
+import {
+  boundIdentity, connection, protoMismatch, serverVersion, sessions, team, teamJoinError, teamJoining, teamReady, wsStatus,
+} from "../stores/store";
 import { ws } from "../ws/singleton";
 import { flash } from "../statusflash";
 import { errorMessage } from "../errors";
 
 export type LaunchRequest = { type: string; path: string; host?: string; port?: number; session?: string };
+
+export type ModalState =
+  | { kind: "cmd" }
+  | { kind: "hail" }
+  | { kind: "brute" }
+  | { kind: "find" }
+  | { kind: "login"; hosts: string[] }
+  | { kind: "pivot"; sid: string }
+  | { kind: "scanner"; mode: "discovery" | "services"; target?: string }
+  | { kind: "launch"; req: LaunchRequest }
+  | { kind: "workspace" }
+  | { kind: "about" }
+  | { kind: "keys" }
+  | { kind: "teamDisconnect" }
+  | null;
+
+export interface AppModalController {
+  modal: () => ModalState;
+  open: (m: Exclude<ModalState, null>) => void;
+  close: () => void;
+  selectedHost: () => string | undefined;
+  selectedHosts: () => string[];
+  rhostsPrefill: () => string | undefined;
+  switchingOperator: () => boolean;
+  operatorBusy: () => boolean;
+  operatorDraft: () => string;
+  setOperatorDraft: (v: string) => void;
+  commitOperator: () => void;
+  cancelOperator: () => void;
+  onPaletteAction: (action: string) => void;
+  onSelectHost: (addr: string, reveal?: boolean) => void;
+  onInteract: (sid: string) => void;
+  onSwitchWorkspace: (name: string) => void;
+}
+
+const KEY_ROWS: [string[], string][] = [
+  [["Ctrl", "K"], "Open command palette"],
+  [["1", "2", "3"], "Switch between Topology, Services, and Hosts"],
+  [["[", "]"], "Toggle Modules and Inspector panels"],
+  [["F"], "Fit the graph to the view"],
+  [["Esc"], "Close menus and dialogs"],
+  [["R-click"], "Context actions on hosts, modules, and table rows"],
+  [["Drag"], "Move nodes, or pan the canvas by its background"],
+  [["Wheel"], "Zoom the graph"],
+  [["Tab"], "Complete console commands"],
+];
 
 function WorkspaceCreateDialog(props: { onClose: () => void; onCreated: (name: string) => void }) {
   const [name, setName] = createSignal("");
@@ -31,11 +79,8 @@ function WorkspaceCreateDialog(props: { onClose: () => void; onCreated: (name: s
     try {
       await ws.command("workspace.add", { name: trimmed });
       props.onClose();
-      if (switchAfter()) {
-        props.onCreated(trimmed);
-      } else {
-        flash(`created workspace ${trimmed}`);
-      }
+      if (switchAfter()) props.onCreated(trimmed);
+      else flash(`created workspace ${trimmed}`);
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -45,9 +90,7 @@ function WorkspaceCreateDialog(props: { onClose: () => void; onCreated: (name: s
 
   return (
     <Modal title="New workspace" onClose={props.onClose} width="420px">
-      <p class="mdesc">
-        Create an isolated Metasploit database workspace for a separate target scope or engagement.
-      </p>
+      <p class="mdesc">Create an isolated Metasploit database workspace for a separate target scope or engagement.</p>
       <div class="mform">
         <label class="field">
           <b>Workspace name</b>
@@ -71,206 +114,127 @@ function WorkspaceCreateDialog(props: { onClose: () => void; onCreated: (name: s
   );
 }
 
-export function AppModals(props: {
-  conn: () => ConnectionState;
-  connected: () => boolean;
-  sessions: () => Record<string, SessionState | undefined>;
-  selectedHost: () => string | undefined;
-  selectedHosts: () => string[];
-  rhostsPrefill: () => string | undefined;
-  scanTarget: () => string | undefined;
-  cmdOpen: () => boolean;
-  hailOpen: () => boolean;
-  bruteOpen: () => boolean;
-  findOpen: () => boolean;
-  loginHosts: () => string[];
-  pivotSid: () => string | undefined;
-  scan: () => "discovery" | "services" | null;
-  launch: () => LaunchRequest | null;
-  workspaceCreateOpen: () => boolean;
-  showAbout: () => boolean;
-  showKeys: () => boolean;
-  teamMode: () => boolean;
-  boundIdentity: () => string;
-  operatorName: () => string;
-  operatorDraft: () => string;
-  confirmTeamDisconnect: () => boolean;
-  wsStatus: () => "connecting" | "open" | "closed";
-  protoMismatch: () => boolean;
-  serverVersion: () => string;
-  onCloseCmd: () => void;
-  onPaletteAction: (action: string) => void;
-  onSelectHostFromPalette: (addr: string) => void;
-  onInteract: (sid: string) => void;
-  onLaunch: (req: LaunchRequest | null) => void;
-  onCloseHail: () => void;
-  onCloseBrute: () => void;
-  onCloseFind: () => void;
-  onFindLaunch: (path: string, host: string, port?: number) => void;
-  onCloseLogin: () => void;
-  onClosePivot: () => void;
-  onScanFromPivot: (subnet: string) => void;
-  onCloseScan: () => void;
-  onConfigureScan: (module: string, target: string) => void;
-  onCloseWorkspaceCreate: () => void;
-  onSwitchWorkspace: (name: string) => void;
-  onCloseAbout: () => void;
-  onCloseKeys: () => void;
-  onOperatorDraft: (v: string) => void;
-  onCommitOperator: () => void;
-  onCloseTeamDisconnect: () => void;
-  onConfirmTeamDisconnect: () => void;
-}) {
+export function AppModals(props: { ctrl: AppModalController }) {
+  const c = () => props.ctrl;
+  const connected = () => connection().status === "connected";
+  const matchKind = <K extends NonNullable<ModalState>["kind"]>(k: K) => {
+    const m = c().modal();
+    return m?.kind === k ? (m as Extract<ModalState, { kind: K }>) : undefined;
+  };
+  const banner = () =>
+    protoMismatch()
+      ? { w: 360, title: "Incompatible Hayduk server", body: "This UI speaks protocol v1 but the server answered with a different version. Restart both from the same build." }
+      : wsStatus() === "closed"
+        ? { w: 340, title: "Connection to Hayduk lost", body: "Reconnecting automatically…" }
+        : undefined;
+
   return (
     <>
-      <Show when={props.cmdOpen()}>
-        <CommandPalette
-          connected={props.connected()}
-          onClose={props.onCloseCmd}
-          onAction={props.onPaletteAction}
-          onSelectHost={props.onSelectHostFromPalette}
-          onInteract={props.onInteract}
-          onLaunchModule={(type, path) => props.onLaunch({ type, path, host: props.rhostsPrefill() })}
-        />
-      </Show>
-
-      <Show when={props.hailOpen()}>
-        <HailMaryDialog host={props.selectedHost()} hosts={props.selectedHosts()} onClose={props.onCloseHail} />
-      </Show>
-
-      <Show when={props.bruteOpen()}>
-        <BruteDialog host={props.selectedHost()} hosts={props.selectedHosts()} onClose={props.onCloseBrute} />
-      </Show>
-
-      <Show when={props.findOpen()}>
-        <FindAttacksDialog host={props.selectedHost()}
-          onLaunch={props.onFindLaunch}
-          onClose={props.onCloseFind} />
-      </Show>
-
-      <Show when={props.loginHosts().length > 0}>
-        <LoginDialog host={props.loginHosts()[0]!} hosts={props.loginHosts()} onClose={props.onCloseLogin} />
-      </Show>
-
-      <Show when={props.pivotSid()}>
-        {(sid) => (
-          <PivotDialog sid={sid()} meterpreter={props.sessions()[sid()]?.type === "meterpreter"}
-            onScan={props.onScanFromPivot}
-            onClose={props.onClosePivot} />
-        )}
-      </Show>
-
-      <Show when={props.scan()}>
-        {(mode) => (
-          <ScanDialog mode={mode()} target={props.scanTarget() ?? props.rhostsPrefill()}
-            onConfigure={props.onConfigureScan}
-            onClose={props.onCloseScan} />
-        )}
-      </Show>
-
-      <Show when={props.launch()}>
-        {(l) => <LaunchDialog type={l().type} path={l().path} prefillHost={l().host} prefillPort={l().port}
-          prefillSession={l().session}
-          onClose={() => props.onLaunch(null)} />}
-      </Show>
-
-      <Show when={props.workspaceCreateOpen()}>
-        <WorkspaceCreateDialog onClose={props.onCloseWorkspaceCreate} onCreated={props.onSwitchWorkspace} />
-      </Show>
-
-      <Show when={props.conn().status === "disconnected" || props.conn().status === "connecting"}>
-        <ConnectDialog conn={props.conn()} onConnect={(p) => ws.command("connect", p)} />
-      </Show>
-
-      <Show when={props.showAbout()}>
-        <Modal title="About hayduk" onClose={props.onCloseAbout}>
-          <div class="about-row">
-            <HaydukMark size={40} tile />
-            <div>
-              <p class="mtext">
-                Graphical attack management console for Metasploit. Runs as a single Go binary
-                with a browser UI. For authorized security testing only.
-              </p>
+      <Switch>
+        <Match when={matchKind("cmd")}>
+          <CommandPalette
+            connected={connected()} onClose={c().close} onAction={c().onPaletteAction}
+            onSelectHost={(addr) => c().onSelectHost(addr, true)} onInteract={c().onInteract}
+            onLaunchModule={(type, path) => c().open({ kind: "launch", req: { type, path, host: c().rhostsPrefill() } })}
+          />
+        </Match>
+        <Match when={matchKind("hail")}>
+          <HailMaryDialog host={c().selectedHost()} hosts={c().selectedHosts()} onClose={c().close} />
+        </Match>
+        <Match when={matchKind("brute")}>
+          <BruteDialog host={c().selectedHost()} hosts={c().selectedHosts()} onClose={c().close} />
+        </Match>
+        <Match when={matchKind("find")}>
+          <FindAttacksDialog host={c().selectedHost()} onClose={c().close}
+            onLaunch={(path, host, port) => {
+              c().onSelectHost(host);
+              c().open({ kind: "launch", req: { type: "exploit", path, host, port } });
+            }} />
+        </Match>
+        <Match when={(() => { const m = matchKind("login"); return m?.hosts.length ? m.hosts.join("\0") : undefined; })()} keyed>
+          {(key) => <LoginDialog host={key.split("\0")[0]!} hosts={key.split("\0")} onClose={c().close} />}
+        </Match>
+        <Match when={matchKind("pivot")?.sid} keyed>
+          {(sid) => (
+            <PivotDialog sid={sid} meterpreter={sessions()[sid]?.type === "meterpreter"}
+              onScan={(target) => c().open({ kind: "scanner", mode: "services", target })} onClose={c().close} />
+          )}
+        </Match>
+        <Match when={matchKind("scanner")} keyed>
+          {(m) => (
+            <ScanDialog mode={m.mode} target={m.target ?? c().rhostsPrefill()}
+              onConfigure={(path, host) => c().open({ kind: "launch", req: { type: "auxiliary", path, host } })} onClose={c().close} />
+          )}
+        </Match>
+        <Match when={matchKind("launch")?.req} keyed>
+          {(l) => <LaunchDialog type={l.type} path={l.path} prefillHost={l.host} prefillPort={l.port} prefillSession={l.session} onClose={c().close} />}
+        </Match>
+        <Match when={matchKind("workspace")}>
+          <WorkspaceCreateDialog onClose={c().close} onCreated={c().onSwitchWorkspace} />
+        </Match>
+        <Match when={matchKind("about")}>
+          <Modal title="About hayduk" onClose={c().close}>
+            <div class="about-row">
+              <HaydukMark size={40} tile />
+              <p class="mtext">Graphical attack management console for Metasploit. Runs as a single Go binary with a browser UI. For authorized security testing only.</p>
             </div>
-          </div>
-          <p class="mnote" style="margin-top:12px">
-            Hayduk {props.serverVersion() || ""} · jolovicdev · MIT
-          </p>
-          <div class="mbtns">
-            <button class="abtn" onClick={props.onCloseAbout}>Close</button>
-          </div>
-        </Modal>
+            <p class="mnote" style="margin-top:12px">Hayduk {serverVersion() || ""} · jolovicdev · MIT</p>
+            <div class="mbtns"><button class="abtn" onClick={c().close}>Close</button></div>
+          </Modal>
+        </Match>
+        <Match when={matchKind("keys")}>
+          <Modal title="Keyboard and mouse" onClose={c().close}>
+            <div class="klist">
+              {KEY_ROWS.map(([keys, desc]) => <div class="krow"><span class="keys">{keys.map(k => <kbd>{k}</kbd>)}</span>{desc}</div>)}
+            </div>
+            <div class="mbtns"><button class="abtn" onClick={c().close}>Close</button></div>
+          </Modal>
+        </Match>
+        <Match when={matchKind("teamDisconnect")}>
+          <Modal title="Disconnect the whole team?" onClose={c().close}>
+            <p class="mdesc">This Hayduk shares one msfrpcd link between all operators. Disconnecting drops it for everyone — live sessions, jobs, and consoles go with it. Campaign data and the event log stay.</p>
+            <div class="mbtns">
+              <button class="abtn" onClick={c().close}>Keep connected</button>
+              <button class="abtn red" onClick={() => { c().close(); void ws.command("disconnect").catch(() => {}); }}>Disconnect team</button>
+            </div>
+          </Modal>
+        </Match>
+      </Switch>
+
+      <Show when={connection().status === "disconnected" || connection().status === "connecting"}>
+        <ConnectDialog conn={connection()} onConnect={(p) => ws.command("connect", p)} />
       </Show>
 
-      <Show when={props.showKeys()}>
-        <Modal title="Keyboard and mouse" onClose={props.onCloseKeys}>
-          <div class="klist">
-            <div class="krow"><span class="keys"><kbd>Ctrl</kbd><kbd>K</kbd></span>Open command palette</div>
-            <div class="krow"><span class="keys"><kbd>1</kbd><kbd>2</kbd><kbd>3</kbd></span>Switch between Topology, Services, and Hosts</div>
-            <div class="krow"><span class="keys"><kbd>[</kbd><kbd>]</kbd></span>Toggle Modules and Inspector panels</div>
-            <div class="krow"><span class="keys"><kbd>F</kbd></span>Fit the graph to the view</div>
-            <div class="krow"><span class="keys"><kbd>Esc</kbd></span>Close menus and dialogs</div>
-            <div class="krow"><span class="keys"><kbd>R-click</kbd></span>Context actions on hosts, modules, and table rows</div>
-            <div class="krow"><span class="keys"><kbd>Drag</kbd></span>Move nodes, or pan the canvas by its background</div>
-            <div class="krow"><span class="keys"><kbd>Wheel</kbd></span>Zoom the graph</div>
-            <div class="krow"><span class="keys"><kbd>Tab</kbd></span>Complete console commands</div>
-          </div>
-          <div class="mbtns">
-            <button class="abtn" onClick={props.onCloseKeys}>Close</button>
-          </div>
-        </Modal>
-      </Show>
-
-      <Show when={props.teamMode() && !props.boundIdentity() && !props.operatorName()}>
-        <Modal title="Who is operating?" onClose={() => props.onOperatorDraft("")}>
-          <p class="mdesc">
-            This Hayduk runs as a team server. Your name rides along on every command and lands
-            next to your actions in the shared event log.
-          </p>
+      <Show when={team() && !boundIdentity() && !teamJoining() && (!teamReady() || c().switchingOperator())}>
+        <Modal title="Who is operating?" onClose={c().cancelOperator}>
+          <p class="mdesc">This Hayduk runs as a team server. Your name rides along on every command and lands next to your actions in the shared event log.</p>
           <div class="mform">
-            <input value={props.operatorDraft()} placeholder="operator name" maxlength={32}
-              onInput={(e) => props.onOperatorDraft(e.currentTarget.value)}
-              onKeyDown={(e) => { if (e.key === "Enter" && props.operatorDraft().trim()) props.onCommitOperator(); }}
+            <input value={c().operatorDraft()} placeholder="operator name" maxlength={32}
+              disabled={c().operatorBusy()}
+              onInput={(e) => c().setOperatorDraft(e.currentTarget.value)}
+              onKeyDown={(e) => { if (e.key === "Enter" && !c().operatorBusy() && c().operatorDraft().trim()) c().commitOperator(); }}
               autocomplete="off" spellcheck={false} />
           </div>
+          <Show when={teamJoinError()}><p role="alert" class="merror">{teamJoinError()}</p></Show>
           <div class="mbtns">
-            <button class="abtn primary" disabled={!props.operatorDraft().trim()} onClick={props.onCommitOperator}>Join</button>
+            <Show when={teamReady()}>
+              <button class="abtn" disabled={c().operatorBusy()} onClick={c().cancelOperator}>Cancel</button>
+            </Show>
+            <button class="abtn primary" disabled={c().operatorBusy() || !c().operatorDraft().trim()} onClick={c().commitOperator}>
+              {c().operatorBusy() ? "Joining…" : teamReady() ? "Switch" : "Join"}
+            </button>
           </div>
         </Modal>
       </Show>
 
-      <Show when={props.confirmTeamDisconnect()}>
-        <Modal title="Disconnect the whole team?" onClose={props.onCloseTeamDisconnect}>
-          <p class="mdesc">
-            This Hayduk shares one msfrpcd link between all operators. Disconnecting drops
-            it for everyone — live sessions, jobs, and consoles go with it. Campaign data
-            and the event log stay.
-          </p>
-          <div class="mbtns">
-            <button class="abtn" onClick={props.onCloseTeamDisconnect}>Keep connected</button>
-            <button class="abtn red" onClick={props.onConfirmTeamDisconnect}>Disconnect team</button>
-          </div>
-        </Modal>
-      </Show>
-
-      <Show when={props.wsStatus() === "closed" && !props.protoMismatch()}>
+      <Show when={banner()}>{(b) => (
         <div class="modalback show">
-          <div class="modal" style="width:340px; text-align:center">
-            <div class="mtitle" style="text-align:center">Connection to Hayduk lost</div>
-            <p>Reconnecting automatically…</p>
+          <div class="modal" style={`width:${b().w}px; text-align:center`}>
+            <div class="mtitle" style="text-align:center">{b().title}</div>
+            <p>{b().body}</p>
           </div>
         </div>
-      </Show>
-
-      <Show when={props.protoMismatch()}>
-        <div class="modalback show">
-          <div class="modal" style="width:360px; text-align:center">
-            <div class="mtitle" style="text-align:center">Incompatible Hayduk server</div>
-            <p>This UI speaks protocol v1 but the server answered with a different version.
-               Restart both from the same build.</p>
-          </div>
-        </div>
-      </Show>
+      )}</Show>
     </>
   );
 }

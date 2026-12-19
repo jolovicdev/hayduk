@@ -35,6 +35,11 @@ export function TopBar(props: {
   onOpenWorkspaces: (anchor: HTMLElement) => void;
 }) {
   const effectiveOperator = () => props.boundIdentity() || props.operatorName() || "unnamed";
+  const teamTitle = (prefix: string) => `${prefix}. Online: ${props.operators().join(", ") || "nobody"}`;
+  const toggleFullscreen = () => {
+    if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
+    else void document.documentElement.requestFullscreen().catch(() => {});
+  };
 
   return (
     <header class="menubar">
@@ -42,82 +47,52 @@ export function TopBar(props: {
         <HaydukMark size={22} />
         <span class="word">hayduk</span>
       </div>
-
       <nav class="mnav" aria-label="Main menu">
         <Dropdown id="m-file" label="File">
-          <MenuItemButton icon="x" label="Disconnect" disabled={props.conn().status === "disconnected"}
-            onClick={props.onDisconnect} />
+          <MenuItemButton icon="x" label="Disconnect" disabled={props.conn().status === "disconnected"} onClick={props.onDisconnect} />
           <div class="dsep"></div>
           <MenuItemButton icon="download-simple" label="Export report…" disabled={!props.connected()} onClick={props.onExportReport} />
           <MenuItemButton icon="info" label="About hayduk" onClick={props.onShowAbout} />
         </Dropdown>
-
         <Dropdown id="m-camp" label="Campaign">
-          <MenuItemButton icon="crosshair" label="Discover hosts…" disabled={!props.connected()}
-            onClick={() => props.onOpenScan("discovery")} />
-          <MenuItemButton icon="wifi-high" label="Scan services…" disabled={!props.connected()}
-            onClick={() => props.onOpenScan("services")} />
-          <MenuItemButton icon="key" label="Brute force logins…" disabled={!props.connected()}
-            onClick={props.onOpenBrute} />
+          <MenuItemButton icon="crosshair" label="Discover hosts…" disabled={!props.connected()} onClick={() => props.onOpenScan("discovery")} />
+          <MenuItemButton icon="wifi-high" label="Scan services…" disabled={!props.connected()} onClick={() => props.onOpenScan("services")} />
+          <MenuItemButton icon="key" label="Brute force logins…" disabled={!props.connected()} onClick={props.onOpenBrute} />
           <div class="dsep"></div>
-          <MenuItemButton icon="lightning" label="Find attacks…" disabled={!props.connected()}
-            onClick={props.onOpenFind} />
+          <MenuItemButton icon="lightning" label="Find attacks…" disabled={!props.connected()} onClick={props.onOpenFind} />
           <div class="dsep"></div>
-          <MenuItemButton icon="fire" label="Hail Mary…" disabled={!props.connected()}
-            onClick={props.onOpenHail} />
+          <MenuItemButton icon="fire" label="Hail Mary…" disabled={!props.connected()} onClick={props.onOpenHail} />
         </Dropdown>
-
         <Dropdown id="m-view" label="View">
           <MenuItemButton icon="graph" label="Topology" hint="1" onClick={() => props.onStage("topo")} />
           <MenuItemButton icon="table" label="Services" hint="2" onClick={() => props.onStage("svc")} />
           <MenuItemButton icon="stack" label="Hosts" hint="3" onClick={() => props.onStage("hosts")} />
           <div class="dsep"></div>
-          <MenuItemButton icon="stack" label={props.leftOpen() ? "Hide modules" : "Show modules"} hint="["
-            onClick={props.onToggleLeft} />
-          <MenuItemButton icon="target" label={props.rightOpen() ? "Hide inspector" : "Show inspector"} hint="]"
-            onClick={props.onToggleRight} />
-          <MenuItemButton icon="command" label="Command palette" hint="Ctrl+K"
-            onClick={props.onOpenCmd} />
+          <MenuItemButton icon="stack" label={props.leftOpen() ? "Hide modules" : "Show modules"} hint="[" onClick={props.onToggleLeft} />
+          <MenuItemButton icon="target" label={props.rightOpen() ? "Hide inspector" : "Show inspector"} hint="]" onClick={props.onToggleRight} />
+          <MenuItemButton icon="command" label="Command palette" hint="Ctrl+K" onClick={props.onOpenCmd} />
           <div class="dsep"></div>
-          <MenuItemButton icon="dots-nine" label={props.grid() ? "Dot grid: on" : "Dot grid: off"}
-            onClick={props.onToggleGrid} />
-          <MenuItemButton icon="arrows-out-simple" label="Fullscreen" hint="F11"
-            onClick={() => {
-              if (document.fullscreenElement) void document.exitFullscreen();
-              else void document.documentElement.requestFullscreen();
-            }} />
+          <MenuItemButton icon="dots-nine" label={props.grid() ? "Dot grid: on" : "Dot grid: off"} onClick={props.onToggleGrid} />
+          <MenuItemButton icon="arrows-out-simple" label="Fullscreen" hint="F11" onClick={toggleFullscreen} />
         </Dropdown>
-
         <Dropdown id="m-help" label="Help">
           <MenuItemButton icon="keyboard" label="Keyboard and mouse" onClick={props.onShowKeys} />
           <div class="dsep"></div>
           <MenuItemButton icon="info" label="About hayduk" onClick={props.onShowAbout} />
         </Dropdown>
       </nav>
-
       <span class="spacer"></span>
-
       <div class="telemetry" aria-label="Campaign telemetry">
-        <button class="tstat" onClick={() => props.onStage("topo")} title="View hosts on topology">
-          HOSTS <b>{props.hostCount()}</b>
-        </button>
-        <button class="tstat" onClick={() => props.onStage("svc")} title="View discovered services">
-          SVCS <b>{props.serviceCount()}</b>
-        </button>
+        <button class="tstat" onClick={() => props.onStage("topo")} title="View hosts on topology">HOSTS <b>{props.hostCount()}</b></button>
+        <button class="tstat" onClick={() => props.onStage("svc")} title="View discovered services">SVCS <b>{props.serviceCount()}</b></button>
         <button class="tstat" classList={{ live: props.liveCount() > 0 }} onClick={() => props.onTab("sessions")} title="View live sessions">
           <span class="tdot"></span>SESSIONS <b>{props.liveCount()}</b>
         </button>
-        <button class="tstat" onClick={() => props.onTab("creds")} title="View recovered credentials">
-          CREDS <b>{props.credCount()}</b>
-        </button>
+        <button class="tstat" onClick={() => props.onTab("creds")} title="View recovered credentials">CREDS <b>{props.credCount()}</b></button>
       </div>
-
       <button class="cmd-trigger" onClick={props.onOpenCmd} title="Open command palette (Ctrl+K)">
-        <i aria-hidden="true" class="ph ph-magnifying-glass"></i>
-        <span>Command</span>
-        <kbd>Ctrl+K</kbd>
+        <i aria-hidden="true" class="ph ph-magnifying-glass"></i><span>Command</span><kbd>Ctrl+K</kbd>
       </button>
-
       <div class="bar-actions">
         <button class="tbtn" disabled={!props.connected()} onClick={props.onExportReport} title="Export HTML campaign report">
           <i aria-hidden="true" class="ph ph-download-simple"></i>Export
@@ -129,28 +104,20 @@ export function TopBar(props: {
           <i aria-hidden="true" class="ph ph-plus"></i>Discover
         </button>
       </div>
-
       <Show when={props.teamMode()}>
-        <span
-          class="chip team-chip"
-          style={props.boundIdentity() ? "cursor:default" : undefined}
-          title={props.boundIdentity()
-            ? `Bound operator token (${effectiveOperator()}). Online: ${props.operators().join(", ") || "nobody"}`
-            : `Team session: click to change operator name. Online: ${props.operators().join(", ") || "nobody"}`}
-          onClick={() => {
-            if (!props.boundIdentity()) props.onSwitchOperator();
-          }}
-        >
-          <i aria-hidden="true" class="ph ph-users-three"></i>
-          <b>{effectiveOperator()}</b> · {props.operators().length}
-        </span>
+        <Show when={!props.boundIdentity()} fallback={
+          <span class="chip team-chip" style="cursor:default" title={teamTitle(`Bound operator token (${effectiveOperator()})`)}>
+            <i aria-hidden="true" class="ph ph-users-three"></i><b>{effectiveOperator()}</b> · {props.operators().length}
+          </span>
+        }>
+          <button type="button" class="chip team-chip" title={teamTitle("Team session: click to change operator name")} onClick={props.onSwitchOperator}>
+            <i aria-hidden="true" class="ph ph-users-three"></i><b>{effectiveOperator()}</b> · {props.operators().length}
+          </button>
+        </Show>
       </Show>
-
       <button class="chip workspace-chip" disabled={!props.connected()} title="Active workspace: click to switch"
         onClick={(e) => props.onOpenWorkspaces(e.currentTarget as HTMLElement)}>
-        <i aria-hidden="true" class="ph ph-stack"></i>
-        <b>{props.conn().workspace || "offline"}</b>
-        <i aria-hidden="true" class="ph ph-caret-down"></i>
+        <i aria-hidden="true" class="ph ph-stack"></i><b>{props.conn().workspace || "offline"}</b><i aria-hidden="true" class="ph ph-caret-down"></i>
       </button>
     </header>
   );

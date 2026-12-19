@@ -7,9 +7,6 @@ export function ConsoleView(props: {
   busy: boolean;
   write: (cmd: string, target?: string) => void;
   tabComplete: (line: string) => Promise<string[]>;
-  // target names what the input is bound to (a session id, or undefined
-  // for the framework console). When it changes, the draft and its history
-  // are cleared instead of silently retargeting.
   target?: () => string;
   placeholder?: string;
 }) {
@@ -18,37 +15,35 @@ export function ConsoleView(props: {
   const [histIdx, setHistIdx] = createSignal(-1);
   let scrollEl: HTMLDivElement | undefined;
   let inputEl: HTMLInputElement | undefined;
-  let stickToBottom = true;
+  let stick = true;
+  let restoreFocus = false;
 
-  function onScroll() {
-    if (!scrollEl) return;
-    const distance = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-    stickToBottom = distance <= 48;
-  }
+  const onScroll = () => {
+    if (scrollEl) stick = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight <= 48;
+  };
 
-  createEffect(() => {
-    props.output();
-    if (scrollEl && stickToBottom) {
-      scrollEl.scrollTop = scrollEl.scrollHeight;
+  createEffect(() => { props.output(); if (scrollEl && stick) scrollEl.scrollTop = scrollEl.scrollHeight; });
+
+  createEffect(on(() => props.busy, (busy, prevBusy) => {
+    if (busy) { if (document.activeElement === inputEl) restoreFocus = true; }
+    else if (prevBusy && restoreFocus) {
+      restoreFocus = false;
+      const a = document.activeElement;
+      if (a === document.body || a === null || scrollEl?.contains(a)) inputEl?.focus();
     }
-  });
+  }));
 
   createEffect(on(() => props.target?.() ?? "", () => {
-    setInput("");
-    setHistory([]);
-    setHistIdx(-1);
-    stickToBottom = true;
+    setInput(""); setHistory([]); setHistIdx(-1); stick = true;
     if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
   }, { defer: true }));
 
   function submit() {
     if (props.busy) return;
     const cmd = input();
-    if (!cmd.trim()) {
-      setInput("");
-      return;
-    }
-    stickToBottom = true;
+    if (!cmd.trim()) { setInput(""); return; }
+    if (document.activeElement === inputEl) restoreFocus = true;
+    stick = true;
     props.write(cmd, props.target?.());
     setHistory(h => pushHistory(h, cmd));
     setHistIdx(-1);
@@ -56,29 +51,19 @@ export function ConsoleView(props: {
   }
 
   async function onKey(e: KeyboardEvent) {
-    if (e.key === "Enter") {
-      e.preventDefault();
-      submit();
-      return;
-    }
-    if (e.key === "Tab") {
+    if (props.busy) return;
+    if (e.key === "Enter") { e.preventDefault(); submit(); }
+    else if (e.key === "Tab") {
       e.preventDefault();
       const line = input();
-      const fragment = line.split(/\s+/).at(-1) ?? "";
-      if (!fragment) return;
+      if (!(line.split(/\s+/).at(-1) ?? "")) return;
       try {
-        const options = await props.tabComplete(line);
-        // the operator may have kept typing while the answer was in
-        // flight; applying a completion for stale text clobbers their input
+        const opts = await props.tabComplete(line);
         if (input() !== line) return;
-        const completed = applyCompletion(line, options);
-        if (completed !== null) setInput(completed);
-      } catch {
-        // completion is best-effort
-      }
-      return;
-    }
-    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        const done = applyCompletion(line, opts);
+        if (done !== null) setInput(done);
+      } catch { /* best-effort */ }
+    } else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
       const h = history();
       if (!h.length) return;
@@ -90,22 +75,16 @@ export function ConsoleView(props: {
 
   return (
     <div class="console" ref={scrollEl} onScroll={onScroll} onClick={(e) => {
-      // Allow dragging to select terminal text without hijacking focus.
-      if (window.getSelection()?.toString()) return;
-      if (e.target !== inputEl) inputEl?.focus();
+      if (!window.getSelection()?.toString() && !props.busy && e.target !== inputEl) inputEl?.focus();
     }}>
-      <Show when={props.output()}>
-        <pre class="console-out">{props.output()}</pre>
-      </Show>
+      <Show when={props.output()}><pre class="console-out">{props.output()}</pre></Show>
       <div class="inputline">
         <span class="pr">{props.prompt}</span>
-        <Show when={!props.busy} fallback={<span class="cl dim">framework is busy</span>}>
-          <input ref={inputEl} value={input()}
-            onInput={(e) => setInput(e.currentTarget.value)}
-            onKeyDown={(e) => void onKey(e)}
-            placeholder={props.placeholder ?? "type a framework command"}
-            autocomplete="off" spellcheck={false} />
-        </Show>
+        <input ref={inputEl} value={input()} disabled={props.busy}
+          onInput={(e) => setInput(e.currentTarget.value)} onKeyDown={(e) => void onKey(e)}
+          placeholder={props.busy ? "framework is busy" : (props.placeholder ?? "type a framework command")}
+          autocomplete="off" spellcheck={false} />
+        <Show when={props.busy}><span class="cl dim" aria-live="polite">busy</span></Show>
       </div>
     </div>
   );

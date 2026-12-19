@@ -33,6 +33,31 @@ describe("loadConnectDefaults", () => {
     expect(d.port).toBe(55553);
     expect(d.ssl).toBe(false);
   });
+
+  it("falls back to defaults when storage throws", () => {
+    const storage = {
+      getItem: () => { throw new Error("SecurityError"); },
+    };
+    expect(loadConnectDefaults(storage)).toEqual({
+      host: "127.0.0.1", port: 55553, ssl: false, username: "msf",
+    });
+  });
+
+  it("falls back to defaults when global localStorage access throws", () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      get() { throw new Error("blocked"); },
+    });
+    try {
+      expect(loadConnectDefaults()).toEqual({
+        host: "127.0.0.1", port: 55553, ssl: false, username: "msf",
+      });
+    } finally {
+      if (desc) Object.defineProperty(globalThis, "localStorage", desc);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  });
 });
 
 describe("friendlyConnectError", () => {

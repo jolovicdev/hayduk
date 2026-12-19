@@ -1,3 +1,5 @@
+import { createSignal } from "solid-js";
+
 type Handler = (msg: any) => void;
 
 export interface WSClient {
@@ -7,31 +9,23 @@ export interface WSClient {
 }
 
 export class CommandError extends Error {
-  code: string;
-  constructor(code: string, message: string) {
-    super(message);
-    this.code = code;
-  }
+  constructor(public code: string, message: string) { super(message); }
 }
 
-// must match protocol.ProtoVersion on the Go side
 const PROTO_VERSION = 1;
+export const MAX_WS_COMMAND_BYTES = 8 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
 
-export function wsURL(loc: { protocol: string; host: string } = location): string {
-  return `${loc.protocol === "https:" ? "wss" : "ws"}://${loc.host}/ws`;
-}
+export const wsURL = (loc: { protocol: string; host: string } = location): string =>
+  `${loc.protocol === "https:" ? "wss" : "ws"}://${loc.host}/ws`;
 
-// operatorHolder names the acting operator (team mode); every command is
-// stamped with it.
-const operatorHolder = { value: "" };
+const [operatorSignal, setOperatorSignal] = createSignal("");
+export const setOperator = (name: string) => setOperatorSignal(name);
+export const currentOperator = () => operatorSignal();
 
-export function setOperator(name: string) {
-  operatorHolder.value = name;
-}
-
-// currentOperator exposes the live identity (header chip, tests).
-export function currentOperator(): string {
-  return operatorHolder.value;
+export function encodeCommandFrame(id: number, method: string, params?: unknown, operator = operatorSignal()): { frame: string; bytes: number } {
+  const frame = JSON.stringify({ type: "command", id, method, params, ...(operator ? { operator } : {}) });
+  return { frame, bytes: utf8Encoder.encode(frame).length };
 }
 
 export function createWS(): WSClient {
@@ -42,45 +36,40 @@ export function createWS(): WSClient {
   const handlers = new Map<string, Set<Handler>>();
   const state = { status: "connecting" as "connecting" | "open" | "closed" };
 
+  function dispatch(type: string, msg: any) {
+    handlers.get(type)?.forEach(h => {
+      try { h(msg); } catch (err) { console.error(`ws handler for "${type}" failed`, err); }
+    });
+  }
+
   function connect() {
     state.status = "connecting";
     sock = new WebSocket(wsURL());
-    // a mismatched server must not be reconnected against forever
     let fatal = false;
     sock.addEventListener("open", () => {
       state.status = "open";
       backoff = 500;
-      handlers.get("open")?.forEach(h => h({}));
+      dispatch("open", {});
     });
     sock.addEventListener("message", (ev) => {
       let msg: any;
-      try {
-        msg = JSON.parse(ev.data);
-      } catch {
-        console.warn("unparseable ws message", ev.data);
-        return;
-      }
+      try { msg = JSON.parse(ev.data); } catch { console.warn("unparseable ws message", ev.data); return; }
       if (msg?.type === "hello") {
         if (typeof msg.proto === "number" && msg.proto !== PROTO_VERSION) {
           fatal = true;
-          handlers.get("proto_mismatch")?.forEach(h => h({ proto: msg.proto, version: msg.version }));
-          try { sock?.close(); } catch { /* already closing */ }
+          dispatch("proto_mismatch", { proto: msg.proto, version: msg.version });
+          try { sock?.close(); } catch { /* closing */ }
           return;
         }
-        // version and team mode are live values, re-read on every hello
-        handlers.get("hello")?.forEach(h => h(msg));
-        return;
-      }
-      if (msg?.type === "response") {
+        dispatch("hello", msg);
+      } else if (msg?.type === "response") {
         const p = pending.get(msg.id);
         pending.delete(msg.id);
         if (!p) return;
         if (msg.ok) p.resolve(msg.data);
         else p.reject(new CommandError(msg.error?.code ?? "internal", msg.error?.message ?? ""));
-        return;
-      }
-      if (msg?.type) {
-        handlers.get(msg.type)?.forEach(h => h(msg));
+      } else if (msg?.type) {
+        dispatch(msg.type, msg);
       } else {
         console.warn("ws message without type", msg);
       }
@@ -88,11 +77,9 @@ export function createWS(): WSClient {
     sock.addEventListener("close", () => {
       state.status = "closed";
       const err = new CommandError("disconnected", "connection to hayduk lost");
-      for (const p of pending.values()) {
-        p.reject(err);
-      }
+      pending.forEach(p => p.reject(err));
       pending.clear();
-      handlers.get("closed")?.forEach(h => h({}));
+      dispatch("closed", {});
       if (!fatal) {
         setTimeout(connect, backoff);
         backoff = Math.min(backoff * 2, 8000);
@@ -106,18 +93,24 @@ export function createWS(): WSClient {
     command<T>(method: string, params?: unknown): Promise<T> {
       const id = nextId++;
       return new Promise<T>((resolve, reject) => {
-        // sending on a half-open socket throws or vanishes; fail fast so
-        // callers see a rejection instead of a promise that never settles
         if (!sock || sock.readyState !== 1) {
           reject(new CommandError("disconnected", "connection to hayduk is not open"));
           return;
         }
+        let encoded: { frame: string; bytes: number };
+        try {
+          encoded = encodeCommandFrame(id, method, params);
+        } catch (err: any) {
+          reject(new CommandError("bad_params", `failed to encode command: ${err?.message ?? err}`));
+          return;
+        }
+        if (encoded.bytes > MAX_WS_COMMAND_BYTES) {
+          reject(new CommandError("bad_params", "command exceeds the 8 MiB WebSocket message limit"));
+          return;
+        }
         pending.set(id, { resolve, reject });
         try {
-          sock.send(JSON.stringify({
-            type: "command", id, method, params,
-            ...(operatorHolder.value ? { operator: operatorHolder.value } : {}),
-          }));
+          sock.send(encoded.frame);
         } catch (err: any) {
           pending.delete(id);
           reject(new CommandError("disconnected", `send failed: ${err?.message ?? err}`));
@@ -126,10 +119,7 @@ export function createWS(): WSClient {
     },
     on(type: string, h: Handler) {
       let set = handlers.get(type);
-      if (!set) {
-        set = new Set();
-        handlers.set(type, set);
-      }
+      if (!set) handlers.set(type, (set = new Set()));
       set.add(h);
       return () => set.delete(h);
     },

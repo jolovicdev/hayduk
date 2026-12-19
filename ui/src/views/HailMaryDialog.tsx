@@ -1,87 +1,54 @@
-import { For, Show, createSignal } from "solid-js";
+import { createSignal } from "solid-js";
 import { Modal } from "../components/modal";
 import { ws } from "../ws/singleton";
-import { campaignState } from "../stores/store";
+import { hosts as storeHosts } from "../stores/store";
 import { flash } from "../statusflash";
-import { errorMessage } from "../errors";
+import { parseMaxPerHost } from "./format";
+import { Btn, DialogFooter, Field, HostChecklist, PortInput, createSubmit } from "./form";
+
+export { parseMaxPerHost };
 
 export function HailMaryDialog(props: { host?: string; hosts?: string[]; onClose: () => void }) {
-  const hosts = () => campaignState().hosts.filter(h => !!h).map(h => h!.address);
-  const initial = new Set<string>(hosts());
-  const preselected = (props.hosts && props.hosts.length > 0 ? props.hosts : (props.host ? [props.host] : []))
-    .filter(h => hosts().includes(h));
-  if (preselected.length > 0) {
-    initial.clear();
-    for (const addr of preselected) initial.add(addr);
-  }
-  const [picked, setPicked] = createSignal<Set<string>>(initial);
+  const hosts = () => storeHosts().filter(h => !!h).map(h => h!.address);
+  const pre = (props.hosts?.length ? props.hosts : props.host ? [props.host] : []).filter(h => hosts().includes(h));
+  const [picked, setPicked] = createSignal<Set<string>>(new Set(pre.length > 0 ? pre : hosts()));
   const [maxPerHost, setMaxPerHost] = createSignal("10");
-  const [error, setError] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const form = createSubmit();
+  const livePicked = () => { const live = new Set(hosts()); return [...picked()].filter(addr => live.has(addr)); };
+  const maxNum = () => parseMaxPerHost(maxPerHost());
+  const allPicked = () => hosts().length > 0 && livePicked().length === hosts().length;
 
-  const allPicked = () => picked().size === hosts().length;
+  const toggle = (addr: string) => setPicked(prev => {
+    const live = new Set(hosts()), next = new Set([...prev].filter(h => live.has(h)));
+    if (next.has(addr)) next.delete(addr); else if (live.has(addr)) next.add(addr);
+    return next;
+  });
 
-  function toggle(addr: string) {
-    setPicked(prev => {
-      const next = new Set(prev);
-      if (next.has(addr)) next.delete(addr);
-      else next.add(addr);
-      return next;
-    });
-  }
-
-  function toggleAll() {
-    setPicked(allPicked() ? new Set<string>() : new Set<string>(hosts()));
-  }
-
-  async function launch() {
-    setBusy(true);
-    setError("");
-    try {
-      const res = await ws.command<{ planned: number }>("campaign.hail_mary", {
-        hosts: [...picked()],
-        maxPerHost: Number(maxPerHost()) || 10,
-      });
+  function launch() {
+    const targets = livePicked(), max = maxNum();
+    if (targets.length === 0) return;
+    if (max === undefined) return form.setError("Max per host must be an integer between 1 and 50.");
+    void form.run(async () => {
+      const res = await ws.command<{ planned: number }>("campaign.hail_mary", { hosts: targets, maxPerHost: max });
       props.onClose();
       flash(`hail mary under way: ${res.planned} launches planned — follow or cancel it in Operations`);
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
     <Modal title="Hail Mary" onClose={props.onClose} width="520px">
-      <p class="mdesc">
-        Run every matching exploit against the selected hosts in sequence. This can disrupt
-        target services. Matches use the same service names and OS family as Find attacks;
-        versions and patch levels are not checked.
-      </p>
+      <p class="mdesc">Run every matching exploit against the selected hosts in sequence. This can disrupt target services. Matches use the same service names and OS family as Find attacks; versions and patch levels are not checked.</p>
       <div style="margin-top:14px; display:flex; align-items:center; gap:8px">
-        <button class="abtn" onClick={toggleAll}>
-          {picked().size > 0 && allPicked() ? "clear all" : "select all"}
-        </button>
-        <label class="field" style="width:110px">
-          <b>Max per host</b>
-          <input value={maxPerHost()} inputmode="numeric"
-            onInput={(e) => setMaxPerHost(e.currentTarget.value)} autocomplete="off" />
-        </label>
+        <Btn label={livePicked().length > 0 && allPicked() ? "clear all" : "select all"}
+          onClick={() => setPicked(allPicked() ? new Set<string>() : new Set<string>(hosts()))} />
+        <Field label="Max per host" style="width:110px">
+          <PortInput value={maxPerHost()} invalid={maxNum() === undefined} onInput={setMaxPerHost} />
+        </Field>
       </div>
-      <div class="picklist">
-        <For each={hosts()}>{(addr) => (
-          <label class="pickrow">
-            <input type="checkbox" checked={picked().has(addr)} onChange={() => toggle(addr)} />
-            <span class="addr">{addr}</span>
-          </label>
-        )}</For>
-      </div>
-      <Show when={error()}><p class="merror">{error()}</p></Show>
-      <div class="mbtns">
-        <button class="abtn red" disabled={busy() || picked().size === 0} onClick={() => void launch()}>
-          {busy() ? "Launching…" : `Launch at ${picked().size} host${picked().size === 1 ? "" : "s"}`}
-        </button>
-      </div>
+      <HostChecklist hosts={hosts()} picked={picked()} onToggle={toggle} />
+      <DialogFooter error={maxNum() === undefined ? "Max per host must be between 1 and 50." : form.error()}
+        busy={form.busy()} submitClass="abtn red" label={`Launch at ${livePicked().length} host${livePicked().length === 1 ? "" : "s"}`}
+        busyLabel="Launching…" disabled={livePicked().length === 0 || maxNum() === undefined} onSubmit={launch} />
     </Modal>
   );
 }

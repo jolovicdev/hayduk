@@ -32,4 +32,18 @@ describe("operator identity", () => {
     });
     expect(currentOperator()).toBe("");
   });
+
+  it("handles throwing storage without crashing or blocking live updates", () => {
+    const broken = {
+      getItem: () => { throw new Error("blocked"); },
+      setItem: () => { throw new Error("quota"); },
+      removeItem: () => { throw new Error("blocked"); },
+    };
+    expect(() => restoreOperator(broken)).not.toThrow();
+    expect(restoreOperator(broken)).toBe("");
+    expect(() => saveOperator("milo", broken)).not.toThrow();
+    expect(currentOperator()).toBe("milo");
+    expect(() => forgetOperator(broken)).not.toThrow();
+    expect(currentOperator()).toBe("");
+  });
 });

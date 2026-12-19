@@ -68,4 +68,19 @@ describe("graph positions", () => {
       ["10.0.0.2", { x: 360, y: 480 }],
     ]));
   });
+
+  it("namespaces positions by workspace when provided", () => {
+    const data = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => data.get(k) ?? null,
+      setItem: (k: string, v: string) => { data.set(k, v); },
+    };
+
+    savePositions(new Map([["10.0.0.1", { x: 10, y: 20 }]]), storage, "alpha");
+    savePositions(new Map([["10.0.0.1", { x: 99, y: 88 }]]), storage, "beta");
+
+    expect(loadPositions(storage, "alpha")).toEqual(new Map([["10.0.0.1", { x: 10, y: 20 }]]));
+    expect(loadPositions(storage, "beta")).toEqual(new Map([["10.0.0.1", { x: 99, y: 88 }]]));
+    expect(loadPositions(storage)).toEqual(new Map());
+  });
 });
