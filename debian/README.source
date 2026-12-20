@@ -3,11 +3,10 @@ hayduk for Debian / Kali Linux
 
 1. Offline Go dependency vendoring
 ----------------------------------
-Hayduk has only four direct/transitive Go module dependencies
-(github.com/gorilla/websocket, github.com/jolovicdev/go-msf/v2,
-github.com/vmihailenco/msgpack/v5, and github.com/vmihailenco/tagparser/v2).
-Because github.com/jolovicdev/go-msf/v2 is not yet packaged separately in
-Debian or Kali, the Debian .orig.tar.xz source tarball includes a vendor/
+Hayduk has only three direct/transitive Go module dependencies
+(github.com/gorilla/websocket, github.com/vmihailenco/msgpack/v5, and
+github.com/vmihailenco/tagparser/v2). To keep Debian and Kali builds
+completely offline, the Debian .orig.tar.xz source tarball includes a vendor/
 directory generated from go.mod via:
 
     go mod vendor

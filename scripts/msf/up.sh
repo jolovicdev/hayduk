@@ -22,8 +22,11 @@ for i in $(seq 1 90); do
         ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$box" 2>/dev/null || true)
         [ -n "$ip" ] && echo "$box up at $ip"
       done
-      msfip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' msf-msf-1 2>/dev/null || true)
-      [ -n "$msfip" ] && echo "msf container at $msfip (callback host for target-container sessions)"
+      msf_cid=$(docker compose ps -q msf 2>/dev/null || true)
+      if [ -n "$msf_cid" ]; then
+        msfip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$msf_cid" 2>/dev/null || true)
+        [ -n "$msfip" ] && echo "msf container at $msfip (callback host for target-container sessions)"
+      fi
     fi
     exit 0
   fi

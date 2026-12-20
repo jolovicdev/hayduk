@@ -9,8 +9,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist/deb}"
-STAGE_DIR="$(mktemp -d)"
-
 OVERRIDE_VERSION=""
 SOURCE_ONLY=0
 
@@ -35,6 +33,12 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ -n "$OVERRIDE_VERSION" && ! "$OVERRIDE_VERSION" =~ ^[0-9A-Za-z.+~-]+$ ]]; then
+    echo "error: invalid version '$OVERRIDE_VERSION' (expected [0-9A-Za-z.+~-]+)" >&2
+    exit 1
+fi
+
+STAGE_DIR="$(mktemp -d)"
 cleanup() {
     rm -rf "$STAGE_DIR"
 }

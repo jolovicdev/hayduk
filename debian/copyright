@@ -32,10 +32,6 @@ Files: vendor/github.com/gorilla/websocket/*
 Copyright: 2013 The Gorilla WebSocket Authors
 License: BSD-2-Clause
 
-Files: vendor/github.com/jolovicdev/go-msf/v2/*
-Copyright: 2026 Dušan Jolović
-License: Expat
-
 Files: vendor/github.com/vmihailenco/msgpack/v5/*
 Copyright: 2013 The github.com/vmihailenco/msgpack Authors
 License: BSD-2-Clause
