@@ -2,10 +2,11 @@ package main
 
 import (
 	"bufio"
+	"cmp"
 	"fmt"
 	"os"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"unicode"
 )
@@ -19,26 +20,14 @@ const (
 )
 
 type operatorSpec struct {
-	name   string
-	token  string
-	source string
+	name, token, source string
 }
 
-// loadOperatorTokens resolves bound per-operator tokens from a 0600 config
-// file (--operators-file or HAYDUK_OPERATORS_FILE) and environment variables
-// (HAYDUK_OPERATORS and HAYDUK_OPERATOR_<name>). Tokens are never accepted as
-// CLI flags so secrets cannot leak into shell history or process listings.
-//
-// Returns a token->name lookup map and the loaded operator names in
-// deterministic order. Error messages never echo token values.
+// loadOperatorTokens resolves bound per-operator tokens from a 0600 file and
+// environment variables (never CLI flags). Errors never echo token values.
 func loadOperatorTokens(flagFile string, environ []string, team bool) (map[string]string, []string, error) {
 	var envFile, envBulk string
-	type envKV struct {
-		name string
-		val  string
-	}
-	var envIndividual []envKV
-
+	var envIndiv []operatorSpec
 	for _, entry := range environ {
 		k, v, ok := strings.Cut(entry, "=")
 		if !ok {
@@ -50,23 +39,21 @@ func loadOperatorTokens(flagFile string, environ []string, team bool) (map[strin
 		case k == envOperators:
 			envBulk = v
 		case strings.HasPrefix(k, envOperatorPrefix):
-			envIndividual = append(envIndividual, envKV{
-				name: strings.TrimPrefix(k, envOperatorPrefix),
-				val:  v,
+			name := strings.TrimPrefix(k, envOperatorPrefix)
+			envIndiv = append(envIndiv, operatorSpec{
+				name:   strings.TrimSpace(name),
+				token:  strings.TrimSpace(v),
+				source: k,
 			})
 		}
 	}
-	sort.Slice(envIndividual, func(i, j int) bool {
-		return envIndividual[i].name < envIndividual[j].name
-	})
+	slices.SortFunc(envIndiv, func(a, b operatorSpec) int { return cmp.Compare(a.name, b.name) })
 
 	filePath := strings.TrimSpace(flagFile)
 	if filePath == "" {
 		filePath = strings.TrimSpace(envFile)
 	}
-
-	hasSource := filePath != "" || strings.TrimSpace(envBulk) != "" || len(envIndividual) > 0
-	if !hasSource {
+	if filePath == "" && strings.TrimSpace(envBulk) == "" && len(envIndiv) == 0 {
 		return nil, nil, nil
 	}
 	if !team {
@@ -75,33 +62,30 @@ func loadOperatorTokens(flagFile string, environ []string, team bool) (map[strin
 
 	var specs []operatorSpec
 	if filePath != "" {
-		fileSpecs, err := readOperatorsFile(filePath)
+		fs, err := readOperatorsFile(filePath)
 		if err != nil {
 			return nil, nil, err
 		}
-		specs = append(specs, fileSpecs...)
+		specs = append(specs, fs...)
 	}
 	if strings.TrimSpace(envBulk) != "" {
-		bulkSpecs, err := parseOperatorsEnv(envBulk)
+		bs, err := parseOperatorsEnv(envBulk)
 		if err != nil {
 			return nil, nil, err
 		}
-		specs = append(specs, bulkSpecs...)
+		specs = append(specs, bs...)
 	}
-	for _, kv := range envIndividual {
-		specs = append(specs, operatorSpec{
-			name:   strings.TrimSpace(kv.name),
-			token:  strings.TrimSpace(kv.val),
-			source: envOperatorPrefix + kv.name,
-		})
-	}
-
-	return validateOperatorSpecs(specs)
+	return validateOperatorSpecs(append(specs, envIndiv...))
 }
 
-// readOperatorsFile opens path, verifies it is a regular file private to the
-// current user (0600 / no group or world bits on Unix), and parses name=token
-// lines. Blank lines and full-line # comments are ignored.
+func splitOperatorSpec(raw, source, errMsg string) (operatorSpec, error) {
+	name, tok, ok := strings.Cut(raw, "=")
+	if !ok {
+		return operatorSpec{}, fmt.Errorf("%s", errMsg)
+	}
+	return operatorSpec{name: strings.TrimSpace(name), token: strings.TrimSpace(tok), source: source}, nil
+}
+
 func readOperatorsFile(path string) ([]operatorSpec, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -129,22 +113,17 @@ func readOperatorsFile(path string) ([]operatorSpec, error) {
 
 	var specs []operatorSpec
 	sc := bufio.NewScanner(f)
-	lineNo := 0
-	for sc.Scan() {
-		lineNo++
+	for lineNo := 1; sc.Scan(); lineNo++ {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		name, tok, ok := strings.Cut(line, "=")
-		if !ok {
-			return nil, fmt.Errorf("operators file %s:%d: expected name=token", path, lineNo)
+		src := fmt.Sprintf("%s:%d", path, lineNo)
+		spec, err := splitOperatorSpec(line, src, fmt.Sprintf("operators file %s: expected name=token", src))
+		if err != nil {
+			return nil, err
 		}
-		specs = append(specs, operatorSpec{
-			name:   strings.TrimSpace(name),
-			token:  strings.TrimSpace(tok),
-			source: fmt.Sprintf("%s:%d", path, lineNo),
-		})
+		specs = append(specs, spec)
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("operators file %s: %w", path, err)
@@ -155,29 +134,21 @@ func readOperatorsFile(path string) ([]operatorSpec, error) {
 	return specs, nil
 }
 
-// parseOperatorsEnv splits HAYDUK_OPERATORS on newlines and commas into
-// name=token bindings. Full-line # comments are ignored when multiline.
 func parseOperatorsEnv(raw string) ([]operatorSpec, error) {
 	var specs []operatorSpec
 	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+		if line = strings.TrimSpace(line); line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
 		for _, item := range strings.Split(line, ",") {
-			item = strings.TrimSpace(item)
-			if item == "" {
+			if item = strings.TrimSpace(item); item == "" {
 				continue
 			}
-			name, tok, ok := strings.Cut(item, "=")
-			if !ok {
-				return nil, fmt.Errorf("%s: expected name=token entries", envOperators)
+			spec, err := splitOperatorSpec(item, envOperators, envOperators+": expected name=token entries")
+			if err != nil {
+				return nil, err
 			}
-			specs = append(specs, operatorSpec{
-				name:   strings.TrimSpace(name),
-				token:  strings.TrimSpace(tok),
-				source: envOperators,
-			})
+			specs = append(specs, spec)
 		}
 	}
 	if len(specs) == 0 {
@@ -198,12 +169,12 @@ func validOperatorName(name string) bool {
 	return true
 }
 
-func validOperatorToken(token string) bool {
-	if len(token) < minOperatorTokLen {
+func validOperatorToken(tok string) bool {
+	if len(tok) < minOperatorTokLen {
 		return false
 	}
-	for _, r := range token {
-		if unicode.IsSpace(r) || unicode.IsControl(r) {
+	for i := range len(tok) {
+		if b := tok[i]; b < 0x21 || b > 0x7e || strings.IndexByte(`";\,+&#%?`, b) >= 0 {
 			return false
 		}
 	}
@@ -213,26 +184,26 @@ func validOperatorToken(token string) bool {
 func validateOperatorSpecs(specs []operatorSpec) (map[string]string, []string, error) {
 	operators := make(map[string]string, len(specs))
 	names := make(map[string]bool, len(specs))
-	orderedNames := make([]string, 0, len(specs))
-	for _, spec := range specs {
-		if !validOperatorName(spec.name) {
-			return nil, nil, fmt.Errorf("%s: operator name %q must be 1-%d printable characters", spec.source, spec.name, maxOperatorNameLen)
+	ordered := make([]string, 0, len(specs))
+	for _, sp := range specs {
+		if !validOperatorName(sp.name) {
+			return nil, nil, fmt.Errorf("%s: operator name %q must be 1-%d printable characters", sp.source, sp.name, maxOperatorNameLen)
 		}
-		if len(spec.token) < minOperatorTokLen {
-			return nil, nil, fmt.Errorf("operator %q (%s) has a token shorter than %d characters", spec.name, spec.source, minOperatorTokLen)
+		if len(sp.token) < minOperatorTokLen {
+			return nil, nil, fmt.Errorf("operator %q (%s) has a token shorter than %d characters", sp.name, sp.source, minOperatorTokLen)
 		}
-		if !validOperatorToken(spec.token) {
-			return nil, nil, fmt.Errorf("operator %q (%s) has a token containing whitespace or control characters", spec.name, spec.source)
+		if !validOperatorToken(sp.token) {
+			return nil, nil, fmt.Errorf("operator %q (%s) has a token containing unsupported characters (use printable ASCII without quotes, semicolons, backslashes, commas, or URL delimiters)", sp.name, sp.source)
 		}
-		if names[spec.name] {
-			return nil, nil, fmt.Errorf("operator %q is defined more than once", spec.name)
+		if names[sp.name] {
+			return nil, nil, fmt.Errorf("operator %q is defined more than once", sp.name)
 		}
-		if _, exists := operators[spec.token]; exists {
-			return nil, nil, fmt.Errorf("operator %q reuses another operator's token", spec.name)
+		if _, exists := operators[sp.token]; exists {
+			return nil, nil, fmt.Errorf("operator %q reuses another operator's token", sp.name)
 		}
-		operators[spec.token] = spec.name
-		names[spec.name] = true
-		orderedNames = append(orderedNames, spec.name)
+		operators[sp.token] = sp.name
+		names[sp.name] = true
+		ordered = append(ordered, sp.name)
 	}
-	return operators, orderedNames, nil
+	return operators, ordered, nil
 }

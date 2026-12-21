@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/jolovicdev/hayduk/internal/engine"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -210,5 +212,84 @@ func TestMessageForScoping(t *testing.T) {
 	local := protocol.NewSnapshot(protocol.CampaignState{})
 	if !messageFor("", local) || messageFor("dana", local) {
 		t.Fatal("local snapshot scoping broken")
+	}
+}
+
+type teamStubRPC struct{}
+
+func (teamStubRPC) Call(ctx context.Context, method msfrpc.Method, args ...any) (any, error) {
+	switch method {
+	case msfrpc.AuthLogin:
+		return map[string]any{"result": "success", "token": "t"}, nil
+	case msfrpc.AuthLogout:
+		return map[string]any{"result": "success"}, nil
+	case msfrpc.CoreVersion:
+		return map[string]any{"version": "6.5.2"}, nil
+	case msfrpc.ConsoleCreate:
+		return map[string]any{"id": "1"}, nil
+	case msfrpc.ConsoleWrite:
+		return map[string]any{"wrote": true}, nil
+	case msfrpc.ConsoleRead:
+		return map[string]any{"data": "", "prompt": "msf > ", "busy": false}, nil
+	case msfrpc.ConsoleDestroy:
+		return map[string]any{"result": "success"}, nil
+	case msfrpc.ModuleExploits, msfrpc.ModuleAuxiliary, msfrpc.ModulePost, msfrpc.ModulePayloads,
+		msfrpc.ModuleEncoders, msfrpc.ModuleNops, msfrpc.ModuleEvasion:
+		return map[string]any{"modules": []any{}}, nil
+	case msfrpc.DbCurrentWorkspace:
+		return map[string]any{"workspace": "default"}, nil
+	case msfrpc.DbHosts:
+		return map[string]any{"hosts": []any{}}, nil
+	case msfrpc.DbServices:
+		return map[string]any{"services": []any{}}, nil
+	case msfrpc.DbCreds:
+		return map[string]any{"creds": []any{}}, nil
+	case msfrpc.DbLoots:
+		return map[string]any{"loots": []any{}}, nil
+	}
+	return map[string]any{}, nil
+}
+
+func TestTeamRenameUpdatesBusSubscriptionAndRejectsInvalidName(t *testing.T) {
+	e := engine.New(engine.Config{
+		RPC:             teamStubRPC{},
+		SessionInterval: time.Hour,
+		JobInterval:     time.Hour,
+		OutputInterval:  time.Hour,
+		RefreshInterval: time.Hour,
+		RouteInterval:   time.Hour,
+	})
+	t.Cleanup(e.Shutdown)
+	if eb := e.Connect(context.Background(), protocol.ConnectParams{}); eb != nil {
+		t.Fatalf("connect: %+v", eb)
+	}
+	s := New(e, "testtoken", Options{Version: "test", Team: true})
+	ts := httptest.NewServer(s.Handler())
+	t.Cleanup(ts.Close)
+	url := "ws" + strings.TrimPrefix(ts.URL, "http") + "/ws"
+
+	c := dialWS(t, s, url, "testtoken")
+	sendCmd(t, c, 1, "operator.join", "dana", nil)
+	readUntil(t, c, func(m map[string]any) bool { return m["type"] == "snapshot" })
+
+	sendCmd(t, c, 2, "operator.join", "dana2", nil)
+	readUntil(t, c, func(m map[string]any) bool { return isResponse(m, 2) })
+
+	sendCmd(t, c, 3, "console.write", "dana2", map[string]any{"command": "version\n"})
+	out := readUntil(t, c, func(m map[string]any) bool {
+		return m["type"] == "consoleOutput" && m["operator"] == "dana2"
+	})
+	if data, _ := out["data"].(string); !strings.Contains(data, "version") {
+		t.Fatalf("expected echoed command on renamed bus subscription, got %+v", out)
+	}
+
+	sendCmd(t, c, 4, "team.chat", "bad\nname", map[string]any{"text": "hi"})
+	resp := readUntil(t, c, func(m map[string]any) bool { return isResponse(m, 4) })
+	if resp["ok"] != false {
+		t.Fatalf("invalid mid-session rename accepted: %+v", resp)
+	}
+	errMap, _ := resp["error"].(map[string]any)
+	if errMap["code"] != protocol.CodeBadParams {
+		t.Fatalf("expected bad_params for invalid mid-session rename, got %+v", resp)
 	}
 }

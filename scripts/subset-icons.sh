@@ -29,7 +29,7 @@ for p in src.rglob("*"):
         continue
     if p.name == "types.ts" and p.parent.name == "protocol":
         continue  # generated constants are data, not icon references
-    text = p.read_text()
+    text = p.read_text(encoding="utf-8")
     names.update(re.findall(r"\bph-([a-z0-9-]+)", text))
     for m in re.finditer(r"([\"'])([a-z0-9][a-z0-9-]*)\1", text):
         names.add(m.group(2))
@@ -40,7 +40,7 @@ names |= {"folder-open"}
 
 codepoints = {}
 for weight, prefix in (("regular", "ph"), ("fill", "ph-fill")):
-    css = (web / weight / "style.css").read_text()
+    css = (web / weight / "style.css").read_text(encoding="utf-8")
     for name, cp in re.findall(r'\.%s\.ph-([a-z0-9-]+):before\s*\{\s*content:\s*"\\([0-9a-f]+)"' % prefix, css):
         codepoints.setdefault(name, {})[prefix] = cp
 
@@ -106,6 +106,6 @@ for name in sorted(used):
         lines.append('.ph.ph-%s:before { content: "\\%s"; }' % (name, used[name]["ph"]))
     if "ph-fill" in used[name]:
         lines.append('.ph-fill.ph-%s:before { content: "\\%s"; }' % (name, used[name]["ph-fill"]))
-out_css.write_text("\n".join(lines) + "\n")
+out_css.write_text("\n".join(lines) + "\n", encoding="utf-8")
 print("%d icons -> %s" % (len(used), out_css))
 EOF

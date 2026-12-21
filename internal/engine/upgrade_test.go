@@ -5,18 +5,18 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
 func TestSessionUpgrade(t *testing.T) {
 	fake := stdFake()
 	upgraded := make(chan []interface{}, 1)
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		upgraded <- args
 		return map[string]interface{}{"job_id": 4, "uuid": "u1"}, nil
 	})
-	fake.set(gomsf.SessionList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionList, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"1": map[string]interface{}{"type": "shell", "session_host": "10.0.0.5", "tunnel_peer": "10.0.0.5"},
 			"2": map[string]interface{}{"type": "meterpreter", "session_host": "10.0.0.6"},

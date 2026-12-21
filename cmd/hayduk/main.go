@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -20,9 +21,21 @@ import (
 	"github.com/jolovicdev/hayduk/internal/store"
 )
 
-var version = "1.1.0"
+const (
+	errTeamWildcard = "--team needs a specific interface address, not a wildcard bind; find one with `ip addr`, e.g. --listen 192.168.1.10:8787"
+	errTeamLoopback = "--team needs a non-loopback --listen bind; operators connect from other machines"
+)
+
+var version = "1.5.0"
 
 func main() {
+	if err := run(); err != nil {
+		fmt.Fprintln(os.Stderr, "hayduk:", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	listen := flag.String("listen", "127.0.0.1:0", "host:port to bind")
 	team := flag.Bool("team", false, "shared campaign for several operators on a trusted network")
 	dev := flag.Bool("dev", false, "proxy UI to a vite dev server")
@@ -38,64 +51,36 @@ func main() {
 
 	if *showVersion {
 		fmt.Println("hayduk", version)
-		return
+		return nil
 	}
-
 	listenSet := false
-	flag.Visit(func(f *flag.Flag) {
-		if f.Name == "listen" {
-			listenSet = true
-		}
-	})
+	flag.Visit(func(f *flag.Flag) { listenSet = listenSet || f.Name == "listen" })
 	if *team {
 		if !listenSet {
-			fmt.Fprintln(os.Stderr, "hayduk: --team needs an explicit --listen bind, e.g. --listen 192.168.1.10:8787")
-			os.Exit(1)
+			return fmt.Errorf("--team needs an explicit --listen bind, e.g. --listen 192.168.1.10:8787")
 		}
-		if host, _, err := net.SplitHostPort(*listen); err == nil {
-			if wildcardHost(host) {
-				// a wildcard cannot be advertised: remote operators would be
-				// handed an unusable http://[::]:port link
-				fmt.Fprintln(os.Stderr, "hayduk: --team needs a specific interface address, not a wildcard bind; find one with `ip addr`, e.g. --listen 192.168.1.10:8787")
-				os.Exit(1)
-			}
-			if loopbackOnly(host) {
-				fmt.Fprintln(os.Stderr, "hayduk: --team needs a non-loopback --listen bind; operators connect from other machines")
-				os.Exit(1)
-			}
+		if err := validateTeamListen(*listen); err != nil {
+			return err
 		}
 	}
-
 	if (*tlsCert == "") != (*tlsKey == "") {
-		fmt.Fprintln(os.Stderr, "hayduk: --tls-cert and --tls-key must be given together")
-		os.Exit(1)
+		return fmt.Errorf("--tls-cert and --tls-key must be given together")
 	}
 
 	operators, operatorNames, err := loadOperatorTokens(*operatorsFile, os.Environ(), *team)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "hayduk:", err)
-		os.Exit(1)
+		return err
 	}
-
 	var token string
-	for {
-		tokenBytes := make([]byte, 16)
-		if _, err := rand.Read(tokenBytes); err != nil {
-			fmt.Fprintln(os.Stderr, "hayduk: cannot generate token:", err)
-			os.Exit(1)
-		}
-		token = hex.EncodeToString(tokenBytes)
-		if _, collision := operators[token]; !collision {
-			break
+	if !(*team && len(operators) > 0) {
+		if token, err = generateToken(operators); err != nil {
+			return err
 		}
 	}
 
-	// Persistence is best effort: an unwritable directory must not stop an
-	// operator from working, it only costs the history.
 	var st *store.Store
 	if !*noPersist && *dataDir != "" {
-		opened, err := store.Open(*dataDir)
-		if err != nil {
+		if opened, err := store.Open(*dataDir); err != nil {
 			fmt.Fprintln(os.Stderr, "hayduk: state disabled:", err)
 		} else {
 			st = opened
@@ -118,12 +103,22 @@ func main() {
 		url, err = srv.Listen(*listen)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "hayduk: listen:", err)
-		os.Exit(1)
+		return fmt.Errorf("listen: %w", err)
+	}
+	defer srv.Close()
+
+	if *team {
+		if tcpAddr, ok := srv.Addr().(*net.TCPAddr); ok {
+			if err := validateTeamIP(tcpAddr.IP); err != nil {
+				return err
+			}
+		}
 	}
 
 	fmt.Println("hayduk", version, "-", url)
-	fmt.Println(url + "/?token=" + token)
+	if token != "" {
+		fmt.Println(url + "/?token=" + token)
+	}
 	if len(operatorNames) > 0 {
 		fmt.Printf("operators loaded (%d): %s (open %s/?token=<operator-token>)\n",
 			len(operatorNames), strings.Join(operatorNames, ", "), url)
@@ -132,59 +127,91 @@ func main() {
 		fmt.Println("state directory:", st.Dir())
 	}
 	if *team {
-		fmt.Println("team mode: share that link with operators on a trusted network; it carries the auth token")
+		if len(operators) > 0 {
+			fmt.Println("team mode: operators authenticate with their bound tokens; no shared anonymous token is enabled")
+		} else {
+			fmt.Println("team mode: share that link with operators on a trusted network; it carries the auth token")
+		}
 	}
-
-	if !*noBrowser && !*team {
+	if !*noBrowser && !*team && token != "" {
 		openBrowser(url + "/?token=" + token)
 	}
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
 	<-sig
-	srv.Close()
+	return nil
 }
 
-// wildcardHost reports whether a --listen host binds every interface: the
-// empty host (":port"), 0.0.0.0, or ::. Hostnames are left alone - they name
-// one machine, and net.Listen reports anything unresolvable itself.
+func generateToken(avoid map[string]string) (string, error) {
+	buf := make([]byte, 16)
+	for {
+		if _, err := rand.Read(buf); err != nil {
+			return "", fmt.Errorf("cannot generate token: %w", err)
+		}
+		tok := hex.EncodeToString(buf)
+		if _, exists := avoid[tok]; !exists {
+			return tok, nil
+		}
+	}
+}
+
+func validateTeamListen(addr string) error {
+	if host, _, err := net.SplitHostPort(addr); err == nil {
+		if wildcardHost(host) {
+			return fmt.Errorf("%s", errTeamWildcard)
+		}
+		if loopbackOnly(host) {
+			return fmt.Errorf("%s", errTeamLoopback)
+		}
+	}
+	if resolved, err := net.ResolveTCPAddr("tcp", addr); err == nil {
+		return validateTeamIP(resolved.IP)
+	}
+	return nil
+}
+
+func validateTeamIP(ip net.IP) error {
+	parsed, ok := netip.AddrFromSlice(ip)
+	if !ok || parsed.Unmap().IsUnspecified() {
+		return fmt.Errorf("%s", errTeamWildcard)
+	}
+	if parsed.Unmap().IsLoopback() {
+		return fmt.Errorf("%s", errTeamLoopback)
+	}
+	return nil
+}
+
 func wildcardHost(host string) bool {
 	if host == "" {
 		return true
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Unmap().IsUnspecified() // "::ffff:0.0.0.0" is the mapped unspecified
+		return ip.Unmap().IsUnspecified()
 	}
-	return false
+	n, err := strconv.ParseUint(host, 0, 32)
+	return err == nil && n == 0
 }
 
-// loopbackOnly reports whether a --listen host can serve nothing but this
-// machine: a literal loopback IP (scoped IPv6 included, which netip parses
-// and Go can bind but net.ParseIP rejects), or a hostname resolving
-// exclusively to loopback (localhost never parses as an IP). Unresolvable
-// names are left to net.Listen, which fails with its own error.
 func loopbackOnly(host string) bool {
 	if host == "" {
 		return false
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.IsLoopback()
+		return ip.Unmap().IsLoopback()
 	}
 	addrs, err := net.LookupHost(host)
-	if err != nil {
+	if err != nil || len(addrs) == 0 {
 		return false
 	}
 	for _, a := range addrs {
-		if ip, err := netip.ParseAddr(a); err != nil || !ip.IsLoopback() {
+		if ip, err := netip.ParseAddr(a); err != nil || !ip.Unmap().IsLoopback() {
 			return false
 		}
 	}
-	return len(addrs) > 0
+	return true
 }
 
-// defaultDataDir is the per-user directory for the audit log and saved
-// campaign state. An empty result means this platform has no config
-// directory, in which case persistence stays off unless --data-dir is given.
 func defaultDataDir() string {
 	dir, err := os.UserConfigDir()
 	if err != nil || dir == "" {
@@ -203,7 +230,7 @@ func openBrowser(url string) {
 	default:
 		cmd = exec.Command("xdg-open", url)
 	}
-	cmd.Stdout = nil
-	cmd.Stderr = nil
-	_ = cmd.Start()
+	if cmd.Start() == nil {
+		go cmd.Wait()
+	}
 }

@@ -93,7 +93,7 @@ Hayduk follows the graphical Metasploit workflow established by [Armitage](https
 | | Hayduk | Armitage |
 |---|---|---|
 | **Runtime** | Single Go binary + browser UI | Java desktop application (requires JVM) |
-| **Connection** | Talks directly to `msfrpcd` via [go-msf](https://github.com/jolovicdev/go-msf) | Java teamserver wrapper around `msfrpcd` |
+| **Connection** | Talks directly to `msfrpcd` via built-in MessagePack RPC (`internal/msfrpc`) | Java teamserver wrapper around `msfrpcd` |
 | **Team mode** | Built-in `--team` with private consoles, shared transcripts, optional TLS (`--tls-cert`), and bound tokens (`--operators-file` / env vars) | Dedicated `teamserver` script over SSL |
 | **Reporting** | Self-contained offline HTML report (printable to PDF) | Text / activity logs |
 | **License** | MIT | BSD |
@@ -233,6 +233,6 @@ make integration    # Requires the running Docker lab
 
 ## Credits and license
 
-Hayduk draws on the graphical Metasploit workflow established by [Armitage](https://github.com/rsmudge/armitage) by Raphael Mudge and communicates with Metasploit through [go-msf](https://github.com/jolovicdev/go-msf).
+Hayduk draws on the graphical Metasploit workflow established by [Armitage](https://github.com/rsmudge/armitage) by Raphael Mudge and communicates directly with Metasploit's MessagePack RPC daemon (`msfrpcd`).
 
 Licensed under [MIT](LICENSE). See [docs/THIRD-PARTY-NOTICES.md](docs/THIRD-PARTY-NOTICES.md) for bundled fonts and icon licenses. Use only on systems you own or have written permission to test.

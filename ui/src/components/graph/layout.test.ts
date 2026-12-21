@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { GROUP_HEADER, GROUP_INSET, NH, NW, cidrCovers, fitLabel, geometrySignature, layoutHosts, layoutPlan, pivotPath, subnetGroups, subnetKey } from "./layout";
+import { GROUP_HEADER, GROUP_INSET, NH, NW, cidrCovers, fitLabel, geometrySignature, layoutHosts, layoutPlan, layoutWithHeld, pivotPath, subnetGroups, subnetKey } from "./layout";
 import { osBadge } from "../../views/os";
 
 describe("subnetKey", () => {
@@ -287,5 +287,39 @@ describe("adaptive layout", () => {
     expect(rowLane).toBeGreaterThan(source.y + NH);
     expect(rowLane).toBeLessThan(positions.get(hosts[3]!.address)!.y);
     expect(lane).toBeGreaterThan(group.x + group.w);
+  });
+});
+
+describe("layoutWithHeld", () => {
+  it("prunes held entries not present in hosts before building positions and anchors", () => {
+    const held = new Map([
+      ["10.0.1.99", { x: 0, y: 0 }],
+      ["10.0.1.1", { x: 300, y: 200 }],
+    ]);
+    const pos = layoutWithHeld(
+      [{ address: "10.0.1.1" }, { address: "10.0.1.2" }],
+      held,
+      3,
+      1,
+    );
+    expect(pos.has("10.0.1.99")).toBe(false);
+    expect(pos.get("10.0.1.1")).toEqual({ x: 300, y: 200 });
+    expect(pos.get("10.0.1.2")).toBeDefined();
+    // Anchor must come from live host 10.0.1.1 (300, 200), not stale 10.0.1.99 (0, 0).
+    expect(pos.get("10.0.1.2")!.y).toBe(200);
+    expect(pos.get("10.0.1.2")!.x).toBeGreaterThan(300);
+  });
+});
+
+describe("other group sorting", () => {
+  it("sorts non-IPv4 addresses deterministically via localeCompare", () => {
+    const pos = layoutHosts(
+      [{ address: "host-10" }, { address: "host-2" }, { address: "alpha" }, { address: "::1" }],
+      new Map(),
+      4,
+      1,
+    );
+    const ordered = [...pos.entries()].sort((a, b) => a[1].x - b[1].x).map(([addr]) => addr);
+    expect(ordered).toEqual(["::1", "alpha", "host-2", "host-10"]);
   });
 });

@@ -52,6 +52,15 @@ describe("buildBrutePlan", () => {
       module: "scanner/ssh/ssh_login",
     });
     expect(already.attempts.map(a => a.pass)).toEqual(["admin"]);
+
+    const onlyUserAsPass = buildBrutePlan({
+      hosts: ["h"], users: ["admin", "ops"], passes: [], addBlank: false, addUserAsPass: true,
+      module: "scanner/ssh/ssh_login",
+    });
+    expect(onlyUserAsPass.attempts).toEqual([
+      { host: "h", user: "admin", pass: "admin" },
+      { host: "h", user: "ops", pass: "ops" },
+    ]);
   });
 
   it("ignores the user list for userless scanners", () => {

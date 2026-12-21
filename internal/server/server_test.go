@@ -19,8 +19,8 @@ import (
 
 	"github.com/gorilla/websocket"
 
-	"github.com/jolovicdev/go-msf/v2"
 	"github.com/jolovicdev/hayduk/internal/engine"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -283,8 +283,8 @@ func TestStaticCacheHeadersAndGzip(t *testing.T) {
 		t.Fatalf("no built js in the embedded dist: %v %v", matches, err)
 	}
 	asset := get("/"+matches[0], true)
-	if cc := asset.Header.Get("Cache-Control"); cc != "public, max-age=31536000, immutable" {
-		t.Fatalf("asset cache-control %q, want immutable", cc)
+	if cc := asset.Header.Get("Cache-Control"); cc != "private, max-age=31536000, immutable" {
+		t.Fatalf("asset cache-control %q, want private immutable", cc)
 	}
 	if ce := asset.Header.Get("Content-Encoding"); ce != "gzip" {
 		t.Fatalf("asset content-encoding %q, want gzip", ce)
@@ -348,16 +348,15 @@ type blockingRPC struct {
 	onCall func(ctx context.Context)
 }
 
-func (b *blockingRPC) Call(ctx context.Context, method gomsf.MsfRpcMethod, args ...interface{}) (interface{}, error) {
+func (b *blockingRPC) Call(ctx context.Context, method msfrpc.Method, args ...interface{}) (interface{}, error) {
 	b.onCall(ctx)
-	return nil, fmt.Errorf("%w: blocked", gomsf.ErrRPC)
+	return nil, fmt.Errorf("%w: blocked", msfrpc.ErrRPC)
 }
 
 func TestOperatorRenameOverWS(t *testing.T) {
-	s, _, wsURL := testServer(t)
+	s, wsURL := testTeamServer(t)
 	c := dialWS(t, s, wsURL, "testtoken")
 	readMsg(t, c) // hello
-	readMsg(t, c) // snapshot
 
 	send := func(operator string) {
 		if err := c.WriteJSON(protocol.ClientMessage{
@@ -427,10 +426,10 @@ func TestKeepaliveGoroutineExitsAfterClose(t *testing.T) {
 // context dies.
 type bootFake struct {
 	mu       sync.Mutex
-	handlers map[gomsf.MsfRpcMethod]func(ctx context.Context, args ...interface{}) (interface{}, error)
+	handlers map[msfrpc.Method]func(ctx context.Context, args ...interface{}) (interface{}, error)
 }
 
-func (b *bootFake) Call(ctx context.Context, method gomsf.MsfRpcMethod, args ...interface{}) (interface{}, error) {
+func (b *bootFake) Call(ctx context.Context, method msfrpc.Method, args ...interface{}) (interface{}, error) {
 	b.mu.Lock()
 	h := b.handlers[method]
 	b.mu.Unlock()
@@ -440,62 +439,62 @@ func (b *bootFake) Call(ctx context.Context, method gomsf.MsfRpcMethod, args ...
 	return h(ctx, args...)
 }
 
-func (b *bootFake) set(method gomsf.MsfRpcMethod, h func(ctx context.Context, args ...interface{}) (interface{}, error)) {
+func (b *bootFake) set(method msfrpc.Method, h func(ctx context.Context, args ...interface{}) (interface{}, error)) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.handlers[method] = h
 }
 
 func newBootFake() *bootFake {
-	b := &bootFake{handlers: make(map[gomsf.MsfRpcMethod]func(ctx context.Context, args ...interface{}) (interface{}, error))}
+	b := &bootFake{handlers: make(map[msfrpc.Method]func(ctx context.Context, args ...interface{}) (interface{}, error))}
 	okList := func(key string) func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return func(ctx context.Context, args ...interface{}) (interface{}, error) {
 			return map[string]interface{}{key: []interface{}{}}, nil
 		}
 	}
-	setList := func(method gomsf.MsfRpcMethod, key string) {
+	setList := func(method msfrpc.Method, key string) {
 		b.set(method, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 			return map[string]interface{}{key: []interface{}{}}, nil
 		})
 	}
-	b.set(gomsf.AuthLogin, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.AuthLogin, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"result": "success", "token": "tok"}, nil
 	})
-	b.set(gomsf.CoreVersion, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.CoreVersion, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"version": "6.5.2", "ruby": "3.3", "api": "1.0"}, nil
 	})
-	b.set(gomsf.SessionList, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.SessionList, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{}, nil
 	})
-	b.set(gomsf.JobList, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.JobList, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{}, nil
 	})
-	b.set(gomsf.DbCurrentWorkspace, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.DbCurrentWorkspace, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"workspace": "default"}, nil
 	})
-	setList(gomsf.ModuleExploits, "modules")
-	setList(gomsf.ModuleAuxiliary, "modules")
-	setList(gomsf.ModulePost, "modules")
-	setList(gomsf.ModulePayloads, "modules")
-	setList(gomsf.ModuleEncoders, "modules")
-	setList(gomsf.ModuleNops, "modules")
-	setList(gomsf.ModuleEvasion, "modules")
-	b.set(gomsf.DbHosts, okList("hosts"))
-	b.set(gomsf.DbServices, okList("services"))
-	b.set(gomsf.DbCreds, okList("creds"))
-	b.set(gomsf.DbLoots, okList("loots"))
-	b.set(gomsf.DbWorkspaces, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	setList(msfrpc.ModuleExploits, "modules")
+	setList(msfrpc.ModuleAuxiliary, "modules")
+	setList(msfrpc.ModulePost, "modules")
+	setList(msfrpc.ModulePayloads, "modules")
+	setList(msfrpc.ModuleEncoders, "modules")
+	setList(msfrpc.ModuleNops, "modules")
+	setList(msfrpc.ModuleEvasion, "modules")
+	b.set(msfrpc.DbHosts, okList("hosts"))
+	b.set(msfrpc.DbServices, okList("services"))
+	b.set(msfrpc.DbCreds, okList("creds"))
+	b.set(msfrpc.DbLoots, okList("loots"))
+	b.set(msfrpc.DbWorkspaces, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"workspaces": []interface{}{"default"}}, nil
 	})
 	var consoles int32
-	b.set(gomsf.ConsoleCreate, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.ConsoleCreate, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		id := atomic.AddInt32(&consoles, 1)
 		return map[string]interface{}{"id": fmt.Sprintf("%d", id-1)}, nil
 	})
-	b.set(gomsf.ConsoleWrite, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.ConsoleWrite, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"wrote": true}, nil
 	})
-	b.set(gomsf.ConsoleRead, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	b.set(msfrpc.ConsoleRead, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
 	})
 	return b
@@ -524,11 +523,11 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 	// every workspace.list parks until its command context dies
 	entered := make(chan struct{}, maxConcurrentCommands+1)
 	var exited atomic.Int32
-	fake.set(gomsf.DbWorkspaces, func(ctx context.Context, args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbWorkspaces, func(ctx context.Context, args ...interface{}) (interface{}, error) {
 		entered <- struct{}{}
 		<-ctx.Done()
 		exited.Add(1)
-		return nil, fmt.Errorf("%w: blocked", gomsf.ErrRPC)
+		return nil, fmt.Errorf("%w: blocked", msfrpc.ErrRPC)
 	})
 	send := func(id int64) {
 		if err := c.WriteJSON(protocol.ClientMessage{
@@ -540,9 +539,28 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 	for i := int64(1); i <= maxConcurrentCommands; i++ {
 		send(i)
 	}
-	// the ninth parks the reader on the semaphore; nothing else is left to
-	// notice the dead link
+	// the ninth command must fail fast with CodeBusy instead of parking the reader
 	send(maxConcurrentCommands + 1)
+	busyResp := readUntilResponse(t, c, maxConcurrentCommands+1)
+	if busyResp["ok"] != false {
+		t.Fatalf("9th command unexpectedly succeeded: %+v", busyResp)
+	}
+	if errObj, _ := busyResp["error"].(map[string]any); errObj["code"] != protocol.CodeBusy {
+		t.Fatalf("9th command error = %+v, want %q", busyResp["error"], protocol.CodeBusy)
+	}
+
+	// operations.cancel must bypass the full semaphore
+	if err := c.WriteJSON(protocol.ClientMessage{
+		Type: protocol.KindCommand, ID: maxConcurrentCommands + 2, Method: protocol.MethodOperationsCancel,
+		Params: json.RawMessage(`{"id":"missing"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cancelResp := readUntilResponse(t, c, maxConcurrentCommands+2)
+	if errObj, _ := cancelResp["error"].(map[string]any); errObj != nil && errObj["code"] == protocol.CodeBusy {
+		t.Fatalf("operations.cancel was blocked by sem: %+v", cancelResp)
+	}
+
 	deadline := time.After(5 * time.Second)
 	for i := 0; i < maxConcurrentCommands; i++ {
 		select {
@@ -551,7 +569,6 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 			t.Fatalf("only %d of %d commands reached the rpc layer", i, maxConcurrentCommands)
 		}
 	}
-	time.Sleep(100 * time.Millisecond) // let the reader park on the ninth send
 
 	c.UnderlyingConn().Close() // kill the tcp link; no close handshake
 
@@ -570,10 +587,9 @@ func TestKeepaliveFailureCancelsStuckCommands(t *testing.T) {
 }
 
 func TestOperatorJoinOverWS(t *testing.T) {
-	s, _, wsURL := testServer(t)
+	s, wsURL := testTeamServer(t)
 	c := dialWS(t, s, wsURL, "testtoken")
 	readMsg(t, c) // hello
-	readMsg(t, c) // snapshot
 
 	if err := c.WriteJSON(protocol.ClientMessage{
 		Type: protocol.KindCommand, ID: 9, Method: "db.refresh", Operator: "dana",
@@ -639,10 +655,9 @@ func TestInstancesDoNotOverwriteAuthCookies(t *testing.T) {
 // operator.join registers presence without a preceding campaign command;
 // a rename moves the entry instead of adding one.
 func TestOperatorJoinCommandRegistersPresence(t *testing.T) {
-	s, _, wsURL := testServer(t)
+	s, wsURL := testTeamServer(t)
 	c := dialWS(t, s, wsURL, "testtoken")
 	readMsg(t, c) // hello
-	readMsg(t, c) // snapshot
 
 	send := func(id int64, operator string) {
 		if err := c.WriteJSON(protocol.ClientMessage{

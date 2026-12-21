@@ -1,12 +1,6 @@
-// Web delivery platforms map onto exploit/multi/script/web_delivery targets.
-// The engine captures the one-liner the module prints, so the UI only picks
-// the platform, a compatible default payload, and the callback addresses.
+import { parsePort } from "./connectForm";
 
-export interface WebDeliveryPlatform {
-  value: string;
-  label: string;
-  payload: string;
-}
+export interface WebDeliveryPlatform { value: string; label: string; payload: string; }
 
 export const WEB_DELIVERY_PLATFORMS: WebDeliveryPlatform[] = [
   { value: "python", label: "Python", payload: "python/meterpreter/reverse_tcp" },
@@ -17,16 +11,8 @@ export const WEB_DELIVERY_PLATFORMS: WebDeliveryPlatform[] = [
   { value: "osx", label: "macOS (curl)", payload: "osx/x64/meterpreter/reverse_tcp" },
 ];
 
-export function defaultPlatform(value: string): WebDeliveryPlatform {
-  return WEB_DELIVERY_PLATFORMS.find(p => p.value === value) ?? WEB_DELIVERY_PLATFORMS[0]!;
-}
+export const defaultPlatform = (value: string) =>
+  WEB_DELIVERY_PLATFORMS.find(p => p.value === value) ?? WEB_DELIVERY_PLATFORMS[0]!;
 
-export function webDeliveryReady(o: {
-  payload: string;
-  lhost: string;
-  lport: string;
-  srvPort: string;
-}): boolean {
-  return o.payload !== "" && o.lhost.trim() !== "" &&
-    Number(o.lport) > 0 && Number(o.srvPort) > 0;
-}
+export const webDeliveryReady = (o: { payload: string; lhost: string; lport: string; srvPort: string }) =>
+  o.payload !== "" && o.lhost.trim() !== "" && parsePort(o.lport) !== undefined && parsePort(o.srvPort) !== undefined;

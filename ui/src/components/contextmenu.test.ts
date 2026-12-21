@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { buildMenuHTML, openContextMenuFor, placeMenu, type MenuItem } from "./contextmenu";
+import { actionableItems, buildMenuHTML, openContextMenuFor, placeMenu, type MenuItem } from "./contextmenu";
 
 describe("openContextMenuFor", () => {
   it("silences the event before the menu opens", () => {
@@ -47,6 +47,20 @@ describe("menu items", () => {
     const html = buildMenuHTML([{ head: '<script>alert(1)</script>' }]);
     expect(html).not.toContain("<script>");
     expect(html).toContain("&lt;script&gt;");
+  });
+
+  it("aligns actionableItems 1-to-1 with rendered citem buttons", () => {
+    const items: MenuItem[] = [
+      { head: "Header", label: "should not bind" },
+      { sep: true, label: "also not a button" },
+      { fn: () => {} },
+      { label: "Delete", danger: true, fn: () => {} },
+    ];
+    const html = buildMenuHTML(items);
+    const buttonCount = (html.match(/<button class="citem/g) ?? []).length;
+    const actionable = actionableItems(items);
+    expect(actionable).toHaveLength(buttonCount);
+    expect(actionable.map(it => it.label)).toEqual([undefined, "Delete"]);
   });
 });
 

@@ -74,6 +74,25 @@ describe("filterTree", () => {
 
   it("empty query keeps nothing", () => {
     expect(filterTree(root, "").size).toBe(0);
+    expect(filterTree(root, "   ").size).toBe(0);
+  });
+
+  it("matches leaves against type/path and trims query whitespace", () => {
+    const multi = buildModuleTree({
+      exploits: ["windows/smb/ms17_010_eternalblue"],
+      auxiliary: ["scanner/smb/smb_version"],
+      evasion: [],
+    });
+    const keep = filterTree(multi, "  exploit/windows  ");
+    expect(keep.has("windows/smb/ms17_010_eternalblue")).toBe(true);
+    expect(keep.has("exploit/windows")).toBe(true);
+    expect(keep.has("exploit")).toBe(true);
+    expect(keep.has("scanner/smb/smb_version")).toBe(false);
+    expect(keep.has("auxiliary")).toBe(false);
+    expect(keep.has("evasion")).toBe(false);
+
+    expect(filterTree(multi, "exploit/windows/nope").size).toBe(0);
+    expect(filterTree(multi, "evasion").size).toBe(0);
   });
 });
 

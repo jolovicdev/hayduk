@@ -1,3 +1,19 @@
+hayduk (1.5.0-0kali1) kali-dev; urgency=medium
+
+  * New upstream release 1.5.0:
+    - Replace go-msf with a native internal/msfrpc MessagePack RPC client
+      supporting single-flight re-authentication and bounded decoding.
+    - Speed up attack matching with an inverted token index, zero-change DB
+      refresh short-circuiting, adaptive RPC polling, prepared WebSocket
+      broadcast caching, and fine-grained SolidJS store signals.
+    - Isolate per-session Meterpreter tool locks across reconnects, support
+      chunked append uploads, and scope workspace event logs and reports.
+    - Harden team operator token auth, WebSocket concurrency limits, bind
+      validation, and client input validation across views and dialogs.
+    - Consolidate shared dialog forms, engine command dispatch, and styles.
+
+ -- Dušan Jolović <184168873+jolovicdev@users.noreply.github.com>  Mon, 21 Dec 2026 14:20:00 +0000
+
 hayduk (1.1.0-0kali1) kali-dev; urgency=medium
 
   * New upstream release 1.1.0:

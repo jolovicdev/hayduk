@@ -5,17 +5,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
 func TestRankPrefetchBatchesAndCaches(t *testing.T) {
 	fake := stdFake()
-	fake.setList(gomsf.ModuleExploits, "modules",
+	fake.setList(msfrpc.ModuleExploits, "modules",
 		"windows/smb/a", "windows/smb/b", "multi/http/c")
-	fake.setList(gomsf.ModuleAuxiliary, "modules", "scanner/smb/d")
-	fake.setList(gomsf.ModulePost, "modules", "multi/manage/e")
-	fake.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+	fake.setList(msfrpc.ModuleAuxiliary, "modules", "scanner/smb/d")
+	fake.setList(msfrpc.ModulePost, "modules", "multi/manage/e")
+	fake.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
 		name := args[1].(string)
 		rank := "normal"
 		if name == "windows/smb/a" || name == "scanner/smb/d" {
@@ -66,7 +66,8 @@ func TestRankCacheSeparatesModuleTypes(t *testing.T) {
 	e := testEngine(t)
 	e.modules = &protocol.ModuleIndex{Exploits: []string{"test/shared"}, Auxiliary: []string{"test/shared"}}
 	f := stdFake()
-	f.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+	e.rpc = f
+	f.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
 		rank := "manual"
 		if args[0].(string) == "exploit" {
 			rank = "excellent"
@@ -80,13 +81,32 @@ func TestRankCacheSeparatesModuleTypes(t *testing.T) {
 	}
 }
 
+func TestRankTargetsPrioritizesExploits(t *testing.T) {
+	e := testEngine(t)
+	e.modules = &protocol.ModuleIndex{
+		Exploits:  []string{"z/exploit", "a/exploit"},
+		Auxiliary: []string{"a/aux"},
+		Post:      []string{"a/post"},
+	}
+	targets := e.rankTargets()
+	if len(targets) != 4 {
+		t.Fatalf("got %d targets", len(targets))
+	}
+	if targets[0].modType != msfrpc.ExploitModuleType || targets[0].name != "a/exploit" ||
+		targets[1].modType != msfrpc.ExploitModuleType || targets[1].name != "z/exploit" ||
+		targets[2].modType != msfrpc.AuxiliaryModuleType || targets[3].modType != msfrpc.PostModuleType {
+		t.Fatalf("unexpected rank target order: %+v", targets)
+	}
+}
+
 // A stale prefetch must not commit over the replacement connection's cache.
 func TestCancelledRankPrefetchCannotCommit(t *testing.T) {
 	e := testEngine(t)
 	e.modules = &protocol.ModuleIndex{Exploits: []string{"test/stale"}}
 	f := stdFake()
+	e.rpc = f
 	entered, resume := make(chan struct{}), make(chan struct{})
-	f.set(gomsf.ModuleInfo, func(...interface{}) (interface{}, error) {
+	f.set(msfrpc.ModuleInfo, func(...interface{}) (interface{}, error) {
 		close(entered)
 		<-resume
 		return map[string]interface{}{"name": "stale", "rank": "manual"}, nil
@@ -104,5 +124,19 @@ func TestCancelledRankPrefetchCannotCommit(t *testing.T) {
 	<-done
 	if got := e.State().ModuleRanks["exploit/test/stale"]; got != "excellent" {
 		t.Fatalf("stale prefetch overwrote the rank: got %q", got)
+	}
+}
+
+func TestRankPrefetchSkipsCommitWhenDisconnected(t *testing.T) {
+	e := testEngine(t)
+	e.modules = &protocol.ModuleIndex{Exploits: []string{"test/a"}}
+	f := stdFake()
+	f.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{"name": args[1], "rank": "manual"}, nil
+	})
+	// e.rpc is nil (disconnected) -> flush must not commit ranks.
+	e.rankPrefetch(context.Background(), f)
+	if len(e.State().ModuleRanks) != 0 {
+		t.Fatalf("disconnected prefetch committed ranks: %+v", e.State().ModuleRanks)
 	}
 }

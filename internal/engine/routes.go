@@ -1,85 +1,128 @@
 package engine
 
 import (
+	"cmp"
 	"context"
-	"sort"
+	"errors"
+	"net"
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// autorouteModule is the post module every pivot add and remove runs
-// through; the UI names the same refname.
-const autorouteModule = "multi/manage/autoroute"
+const (
+	autorouteModule = "multi/manage/autoroute"
+	routeRPCTimeout = 10 * time.Second
+	routeDrainReads = 5
+	routeEmptyRetry = 3
+)
 
-// msfrpcd has no route RPC, so the engine owns a second, operator-invisible
-// console and polls `route` there. The table rows are the only route source
-// that carries subnet and gateway; the add/remove confirmations do not.
-
-var maskOctetBits = map[int]int{
-	0: 0, 128: 1, 192: 2, 224: 3, 240: 4, 248: 5, 252: 6, 254: 7, 255: 8,
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
-// maskToPrefix turns a dotted-quad netmask into a CIDR prefix length; ""
-// for anything else (IPv6 masks keep their raw form).
+// adaptivePollDelay ramps 25ms -> 100ms -> steady so fast replies return immediately.
+func adaptivePollDelay(step int, steady time.Duration) time.Duration {
+	if steady >= 10*time.Second {
+		return steady
+	}
+	switch step {
+	case 0:
+		return min(25*time.Millisecond, steady)
+	case 1:
+		return min(100*time.Millisecond, steady)
+	default:
+		return steady
+	}
+}
+
+func readConsoleTimeout(ctx context.Context, con *msfrpc.ConsoleClient, timeout time.Duration) (*msfrpc.ConsoleReadResult, error) {
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return con.Read(rctx)
+}
+
 func maskToPrefix(mask string) string {
-	parts := strings.Split(mask, ".")
-	if len(parts) != 4 {
+	addr, err := netip.ParseAddr(mask)
+	if err != nil || addr.Zone() != "" {
 		return ""
 	}
-	total := 0
-	partial := false
-	for _, p := range parts {
-		n, err := strconv.Atoi(p)
-		if err != nil {
-			return ""
-		}
-		bits, ok := maskOctetBits[n]
-		if !ok || (partial && n != 0) {
-			return ""
-		}
-		total += bits
-		if bits < 8 {
-			partial = true
-		}
+	ones, bits := net.IPMask(addr.AsSlice()).Size()
+	if bits == 0 {
+		return ""
 	}
-	return strconv.Itoa(total)
+	return strconv.Itoa(ones)
 }
 
-// parseRoutes reads the `route` console table. A row is "subnet netmask
-// Session N"; the gateway's space makes it four whitespace fields. Only
-// session gateways are pivots; local routes are not tracked.
+func isNumericSessionID(s string) bool {
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s != ""
+}
+
 func parseRoutes(data string) []*protocol.RouteState {
 	var routes []*protocol.RouteState
-	for _, line := range strings.Split(data, "\n") {
+	seen := make(map[string]bool)
+	for line := range strings.SplitSeq(data, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) != 4 || fields[2] != "Session" {
+		if len(fields) != 4 || fields[2] != "Session" || !isNumericSessionID(fields[3]) {
 			continue
 		}
-		subnet := fields[0]
-		if prefix := maskToPrefix(fields[1]); prefix != "" {
-			subnet += "/" + prefix
+		subnetAddr, err1 := netip.ParseAddr(fields[0])
+		maskAddr, err2 := netip.ParseAddr(fields[1])
+		if err1 != nil || err2 != nil || subnetAddr.Zone() != "" || maskAddr.Zone() != "" || maskAddr.Is4() != subnetAddr.Is4() {
+			continue
 		}
-		routes = append(routes, &protocol.RouteState{Subnet: subnet, SessionID: fields[3]})
+		suffix := maskToPrefix(fields[1])
+		if suffix == "" {
+			suffix = maskAddr.String()
+		}
+		r := &protocol.RouteState{Subnet: subnetAddr.String() + "/" + suffix, SessionID: fields[3]}
+		if key := r.Subnet + " via " + r.SessionID; !seen[key] {
+			seen[key] = true
+			routes = append(routes, r)
+		}
 	}
-	sort.Slice(routes, func(i, j int) bool {
-		if routes[i].Subnet != routes[j].Subnet {
-			return routes[i].Subnet < routes[j].Subnet
-		}
-		return routes[i].SessionID < routes[j].SessionID
+	slices.SortFunc(routes, func(a, b *protocol.RouteState) int {
+		return cmp.Or(cmp.Compare(a.Subnet, b.Subnet), cmp.Compare(a.SessionID, b.SessionID))
 	})
 	return routes
 }
 
-func routeKey(r *protocol.RouteState) string {
-	return r.Subnet + " via " + r.SessionID
-}
+func routeKey(r *protocol.RouteState) string { return r.Subnet + " via " + r.SessionID }
 
-func (e *Engine) routeLoop(ctx context.Context, monitor *gomsf.EventMonitor, console *gomsf.MsfConsole) {
-	e.pollRoutes(ctx, monitor, console)
+func (e *Engine) routeLoop(ctx context.Context, monitor *msfrpc.EventMonitor, console *msfrpc.ConsoleClient) {
+	e.drainRouteBanner(ctx, console)
+	poll := func() {
+		if console == nil {
+			console = e.recreateRouteConsole(ctx, monitor, nil)
+			if console == nil {
+				return
+			}
+		}
+		if e.pollRoutes(ctx, monitor, console) {
+			console = e.recreateRouteConsole(ctx, monitor, console)
+		}
+	}
+	poll()
 	ticker := time.NewTicker(e.cfg.RouteInterval)
 	defer ticker.Stop()
 	for {
@@ -87,16 +130,60 @@ func (e *Engine) routeLoop(ctx context.Context, monitor *gomsf.EventMonitor, con
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			e.pollRoutes(ctx, monitor, console)
+			poll()
 		case <-e.routeKick:
-			e.pollRoutes(ctx, monitor, console)
+			poll()
 		}
 	}
 }
 
-// kickRoutePoll asks the route loop for an immediate poll. The channel is
-// buffered and the send non-blocking: with no loop running the kick just
-// sits for the next connection's first poll, which is harmless.
+func (e *Engine) recreateRouteConsole(ctx context.Context, monitor *msfrpc.EventMonitor, old *msfrpc.ConsoleClient) *msfrpc.ConsoleClient {
+	e.mu.Lock()
+	if e.monitor != monitor || e.rpc == nil || (old != nil && e.routeConsole != old) {
+		e.mu.Unlock()
+		return nil
+	}
+	rpc := e.rpc
+	if old != nil {
+		e.routeConsole = nil
+		e.logf(protocol.LevelWarn, "route console %s disappeared; recreating", old.CID)
+	}
+	e.mu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, routeRPCTimeout)
+	con, err := msfrpc.CreateConsole(cctx, rpc)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			e.monitorError(monitor, err)
+		}
+		return nil
+	}
+	next := msfrpc.NewConsole(rpc, con.ID)
+	e.mu.Lock()
+	if e.monitor != monitor || e.rpc != rpc {
+		e.mu.Unlock()
+		go releaseConsoles(rpc, []string{con.ID})
+		return nil
+	}
+	e.routeConsole = next
+	e.mu.Unlock()
+	e.drainRouteBanner(ctx, next)
+	return next
+}
+
+func (e *Engine) drainRouteBanner(ctx context.Context, console *msfrpc.ConsoleClient) {
+	for i := range routeDrainReads {
+		if ctx.Err() != nil {
+			return
+		}
+		res, err := readConsoleTimeout(ctx, console, routeRPCTimeout)
+		if err != nil || (!res.Busy && res.Data == "") || !sleepCtx(ctx, adaptivePollDelay(i, e.cfg.OutputInterval)) {
+			return
+		}
+	}
+}
+
 func (e *Engine) kickRoutePoll() {
 	select {
 	case e.routeKick <- struct{}{}:
@@ -104,66 +191,68 @@ func (e *Engine) kickRoutePoll() {
 	}
 }
 
-func (e *Engine) pollRoutes(ctx context.Context, monitor *gomsf.EventMonitor, console *gomsf.MsfConsole) {
-	if err := console.Write(ctx, "route\n"); err != nil {
-		e.monitorError(monitor, err)
-		return
-	}
-	timer := time.NewTimer(e.cfg.OutputInterval)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return
-	case <-timer.C:
-	}
-	// msfrpcd streams the table as it prints; a busy read carries a partial
-	// table that would read as mass removals. Keep draining until the prompt
-	// returns, bounded so a wedged console cannot stall the loop forever.
-	// Each read drains only what printed since the last one, so the chunks
-	// assemble into the full table.
-	result, err := console.Read(ctx)
+func (e *Engine) pollRoutes(ctx context.Context, monitor *msfrpc.EventMonitor, console *msfrpc.ConsoleClient) (recreate bool) {
+	wctx, wcancel := context.WithTimeout(ctx, routeRPCTimeout)
+	err := console.Write(wctx, "route\n")
+	wcancel()
 	if err != nil {
-		e.monitorError(monitor, err)
-		return
-	}
-	data := result.Data
-	for i := 0; err == nil && result.Busy && i < 10; i++ {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(e.cfg.OutputInterval):
+		if errors.Is(err, msfrpc.ErrConsoleNotFound) {
+			return true
 		}
-		result, err = console.Read(ctx)
-		if err == nil {
-			data += result.Data
-		}
-	}
-	if err != nil {
 		e.monitorError(monitor, err)
-		return
+		return false
 	}
-	if result.Busy {
-		return // table never settled; the next poll retries
+	var (
+		data              string
+		res               *msfrpc.ConsoleReadResult
+		step, empty, busy int
+	)
+	for {
+		if !sleepCtx(ctx, adaptivePollDelay(step, e.cfg.OutputInterval)) {
+			return false
+		}
+		step++
+		if res, err = readConsoleTimeout(ctx, console, routeRPCTimeout); err != nil {
+			if errors.Is(err, msfrpc.ErrConsoleNotFound) {
+				return true
+			}
+			e.monitorError(monitor, err)
+			return false
+		}
+		data += res.Data
+		if !res.Busy && data == "" && empty < routeEmptyRetry {
+			empty++
+			continue
+		}
+		if res.Busy && busy < 10 {
+			busy++
+			continue
+		}
+		break
 	}
-	routes := parseRoutes(cleanOutput(data))
+	if res.Busy {
+		return false
+	}
+	cleaned := cleanOutput(data)
+	lower := strings.ToLower(cleaned)
+	if !strings.Contains(lower, "routing table") && !strings.Contains(lower, "no routes") {
+		return false
+	}
+	routes := parseRoutes(cleaned)
 
 	e.mu.Lock()
-	if e.routeConsole != console {
-		e.mu.Unlock()
-		return
+	defer e.mu.Unlock()
+	if e.routeConsole != console || slices.EqualFunc(e.routes, routes, func(a, b *protocol.RouteState) bool { return *a == *b }) {
+		return false
 	}
-	if sameRoutes(e.routes, routes) {
-		e.mu.Unlock()
-		return
+	routeSet := func(list []*protocol.RouteState) map[string]bool {
+		m := make(map[string]bool, len(list))
+		for _, r := range list {
+			m[routeKey(r)] = true
+		}
+		return m
 	}
-	current := make(map[string]bool, len(e.routes))
-	for _, r := range e.routes {
-		current[routeKey(r)] = true
-	}
-	next := make(map[string]bool, len(routes))
-	for _, r := range routes {
-		next[routeKey(r)] = true
-	}
+	current, next := routeSet(e.routes), routeSet(routes)
 	for _, r := range e.routes {
 		if !next[routeKey(r)] {
 			e.logf(protocol.LevelInfo, "route removed: %s through session %s", r.Subnet, r.SessionID)
@@ -176,17 +265,5 @@ func (e *Engine) pollRoutes(ctx context.Context, monitor *gomsf.EventMonitor, co
 	}
 	e.routes = routes
 	e.bus.send(protocol.RoutesUpdate(routes))
-	e.mu.Unlock()
-}
-
-func sameRoutes(a, b []*protocol.RouteState) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if *a[i] != *b[i] {
-			return false
-		}
-	}
-	return true
+	return false
 }

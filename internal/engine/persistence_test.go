@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 	"github.com/jolovicdev/hayduk/internal/store"
 )
@@ -88,8 +88,8 @@ func TestEngineLoadsAuditLogAndContinuesSequence(t *testing.T) {
 func handlerFake(t *testing.T) *fakeRPC {
 	t.Helper()
 	fake := stdFake()
-	fake.set(gomsf.ModuleInfo, okModuleInfo())
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleInfo, okModuleInfo())
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		if args[0].(string) == "payload" {
 			return map[string]interface{}{
 				"LHOST": map[string]interface{}{"type": "address", "required": true, "desc": "callback"},
@@ -98,7 +98,7 @@ func handlerFake(t *testing.T) *fakeRPC {
 		}
 		return map[string]interface{}{}, nil
 	})
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"job_id": 7, "uuid": "u-handler"}, nil
 	})
 	return fake
@@ -150,7 +150,7 @@ func TestBootstrapPrunesListenersWhoseJobIsGone(t *testing.T) {
 		t.Fatal(err)
 	}
 	fake := stdFake()
-	fake.set(gomsf.JobList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.JobList, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"3": "Exploit: multi/handler"}, nil
 	})
 	e := persistentEngine(t, fake, st)
@@ -232,8 +232,8 @@ func TestRankCacheLoadsAndPersists(t *testing.T) {
 
 	st2 := testStore(t)
 	fake := stdFake()
-	fake.setList(gomsf.ModuleExploits, "modules", "windows/smb/a", "windows/smb/b")
-	fake.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+	fake.setList(msfrpc.ModuleExploits, "modules", "windows/smb/a", "windows/smb/b")
+	fake.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"name": "n", "rank": "excellent"}, nil
 	})
 	e2 := persistentEngine(t, fake, st2)
@@ -242,4 +242,95 @@ func TestRankCacheLoadsAndPersists(t *testing.T) {
 		t.Fatalf("persisted rank %q", got)
 	}
 	_ = e2
+}
+
+func TestListenerJobZeroAndOptionsFallbackAndReusedJobPruning(t *testing.T) {
+	st := testStore(t)
+	fake := handlerFake(t)
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{
+			"LHOST": map[string]interface{}{"type": "address", "required": true, "desc": "callback"},
+			"LPORT": map[string]interface{}{"type": "integer", "required": true, "desc": "port"},
+		}, nil
+	})
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{"job_id": 0, "uuid": "u-zero"}, nil
+	})
+	e := persistentEngine(t, fake, st)
+	_, eb := e.Exec(context.Background(), "ana", protocol.MethodModuleExecute, json.RawMessage(`{
+		"type":"exploit","name":"multi/handler",
+		"options":{"LHOST":"10.0.0.42","LPORT":5555},
+		"payload":"linux/x64/meterpreter/reverse_tcp",
+		"payloadOptions":{}
+	}`))
+	if eb != nil {
+		t.Fatalf("handler job 0: %+v", eb)
+	}
+	got := e.State().Listeners
+	if len(got) != 1 || got[0].JobID != "0" || got[0].Lhost != "10.0.0.42" || got[0].Lport != 5555 {
+		t.Fatalf("job 0 listener mismatch: %+v", got)
+	}
+
+	// job_id: nil (inline / no job started) must NOT register a phantom listener.
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{"job_id": nil, "uuid": "u-nil"}, nil
+	})
+	if _, eb := e.Exec(context.Background(), "ana", protocol.MethodModuleExecute, json.RawMessage(`{
+		"type":"exploit","name":"multi/handler",
+		"options":{"LHOST":"10.0.0.99","LPORT":6666},
+		"payload":"linux/x64/meterpreter/reverse_tcp",
+		"payloadOptions":{}
+	}`)); eb != nil {
+		t.Fatalf("handler job nil: %+v", eb)
+	}
+	if got := e.State().Listeners; len(got) != 1 || got[0].Lport != 5555 {
+		t.Fatalf("job_id: nil overwrote or added phantom listener: %+v", got)
+	}
+
+	// Negative job id is rejected; disconnected engine does not register.
+	e.registerListener("ana", -1, "linux/x64/meterpreter/reverse_tcp", nil)
+	if len(e.State().Listeners) != 1 {
+		t.Fatalf("negative job id registered: %+v", e.State().Listeners)
+	}
+	e.Disconnect()
+	e.registerListener("ana", 9, "linux/x64/meterpreter/reverse_tcp", nil)
+	if len(e.State().Listeners) != 0 {
+		t.Fatalf("listener registered while disconnected: %+v", e.State().Listeners)
+	}
+
+	// Reused job id whose live job name is unrelated must prune stale listener.
+	st2 := testStore(t)
+	if err := st2.SaveListeners([]*protocol.ListenerState{
+		{JobID: "3", Payload: "linux/x64/meterpreter/reverse_tcp", Lhost: "10.0.0.5", Lport: 4444},
+		{JobID: "4", Payload: "linux/x64/meterpreter/reverse_tcp", Lhost: "10.0.0.5", Lport: 4445},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fake2 := stdFake()
+	fake2.set(msfrpc.JobList, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{
+			"3": "Exploit: windows/smb/ms17_010_eternalblue",
+			"4": "Exploit: multi/script/web_delivery",
+		}, nil
+	})
+	e2 := persistentEngine(t, fake2, st2)
+	if got := e2.State().Listeners; len(got) != 1 || got[0].JobID != "4" {
+		t.Fatalf("expected only web_delivery listener kept, got %+v", got)
+	}
+}
+
+func TestSaveListenersIgnoresStaleSnapshots(t *testing.T) {
+	st := testStore(t)
+	e := New(Config{Store: st})
+	defer e.Shutdown()
+
+	older := listenerSnap{seq: 1, list: []*protocol.ListenerState{{JobID: "1", Payload: "old"}}}
+	newer := listenerSnap{seq: 2, list: []*protocol.ListenerState{{JobID: "2", Payload: "new"}}}
+	e.saveListeners(newer)
+	e.saveListeners(older)
+
+	got := st.LoadListeners()
+	if len(got) != 1 || got[0].JobID != "2" || got[0].Payload != "new" {
+		t.Fatalf("stale listener snapshot overwrote newer write: %+v", got)
+	}
 }

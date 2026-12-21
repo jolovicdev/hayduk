@@ -188,3 +188,32 @@ func TestOperationsCancelCommand(t *testing.T) {
 		t.Fatal("cancel command did not cancel the context")
 	}
 }
+
+func TestFinishOperationCancelsAndAdvanceIsMonotonicAndSortTieBreak(t *testing.T) {
+	e := connectedEngine(t, stdFake())
+	id, ctx, eb := e.beginOperation(protocol.OpScan, "milo", "default", "10.0.0.1", 0, 10)
+	if eb != nil {
+		t.Fatal(eb)
+	}
+	e.advanceOperation(id, 5, "halfway")
+	e.advanceOperation(id, 2, "stale")
+	if op := e.operationByID(id); op == nil || op.Done != 5 {
+		t.Fatalf("expected monotonic Done=5, got %+v", op)
+	}
+	e.finishOperation(id, protocol.OpFailed, "stopped")
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("finishOperation did not invoke op.cancel()")
+	}
+
+	now := time.Now().UTC()
+	e.mu.Lock()
+	e.operations["op-100"] = &operation{st: protocol.OperationState{ID: "op-100", Status: protocol.OpDone, StartedAt: now}}
+	e.operations["op-200"] = &operation{st: protocol.OperationState{ID: "op-200", Status: protocol.OpDone, StartedAt: now}}
+	list := e.operationListLocked()
+	e.mu.Unlock()
+	if list[0].ID != "op-200" || list[1].ID != "op-100" {
+		t.Fatalf("expected deterministic ID tie-break [op-200, op-100], got [%s, %s]", list[0].ID, list[1].ID)
+	}
+}

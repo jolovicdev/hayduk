@@ -7,544 +7,480 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// execCommand runs one dispatched command; the engine lock is NOT held.
-func (e *Engine) execCommand(ctx context.Context, operator, method string, params json.RawMessage) (json.RawMessage, *protocol.ErrorBody) {
-	if !knownMethod(method) {
-		return nil, &protocol.ErrorBody{Code: protocol.CodeUnknownMethod, Message: "no such method: " + method}
-	}
-	// the workspace the command starts in rides with its events: switching
-	// workspaces mid-RPC must not re-attribute the result
-	rpc, ws := e.dispatchScope()
-	if rpc == nil {
-		return nil, notConnected()
-	}
+type cmdReq struct {
+	ctx      context.Context
+	e        *Engine
+	rpc      msfrpc.RPCCaller
+	operator string
+	ws       string
+}
 
-	switch method {
-	case protocol.MethodConsoleWrite:
-		var p protocol.ConsoleWriteParams
-		if eb := parseParams(params, &p); eb != nil {
+type cmdSpec struct {
+	noRPC bool
+	run   func(cmdReq, json.RawMessage) (json.RawMessage, *protocol.ErrorBody)
+}
+
+func cmd[P any](fn func(cmdReq, P) (json.RawMessage, *protocol.ErrorBody)) cmdSpec {
+	return cmdSpec{run: func(r cmdReq, raw json.RawMessage) (json.RawMessage, *protocol.ErrorBody) {
+		var p P
+		if eb := parseParams(raw, &p); eb != nil {
 			return nil, eb
 		}
-		if p.Command == "" {
-			return nil, badParam("command is required")
-		}
-		oc, eb := e.consoleFor(ctx, operator)
-		if eb != nil {
+		return fn(r, p)
+	}}
+}
+
+func cmdVoid[P any](fn func(cmdReq, P) *protocol.ErrorBody) cmdSpec {
+	return cmd(func(r cmdReq, p P) (json.RawMessage, *protocol.ErrorBody) { return nil, fn(r, p) })
+}
+
+func cmdNoRPC[P any](fn func(cmdReq, P) (json.RawMessage, *protocol.ErrorBody)) cmdSpec {
+	s := cmd(fn)
+	s.noRPC = true
+	return s
+}
+
+func cmdNoRPCVoid[P any](fn func(cmdReq, P) *protocol.ErrorBody) cmdSpec {
+	s := cmdVoid(fn)
+	s.noRPC = true
+	return s
+}
+
+func cmdRaw(noRPC bool, fn func(cmdReq) (json.RawMessage, *protocol.ErrorBody)) cmdSpec {
+	return cmdSpec{noRPC: noRPC, run: func(r cmdReq, _ json.RawMessage) (json.RawMessage, *protocol.ErrorBody) { return fn(r) }}
+}
+
+func cmdMod[P any](ref func(P) (string, string), fn func(cmdReq, P) (json.RawMessage, *protocol.ErrorBody)) cmdSpec {
+	return cmd(func(r cmdReq, p P) (json.RawMessage, *protocol.ErrorBody) {
+		if eb := requireModuleRef(ref(p)); eb != nil {
 			return nil, eb
 		}
-		if err := oc.console.Write(ctx, p.Command); err != nil {
-			return nil, mapErr(err)
+		return fn(r, p)
+	})
+}
+
+func cmdSID[P any](sid func(P) string, fn func(cmdReq, P) (json.RawMessage, *protocol.ErrorBody)) cmdSpec {
+	return cmd(func(r cmdReq, p P) (json.RawMessage, *protocol.ErrorBody) {
+		if sid(p) == "" {
+			return nil, badParam("sid is required")
 		}
-		// Readiness is restored only when a read issued after this write
-		// reports the console idle (consoleRead checks the generation):
-		// the buffered prompt must not go out here, or browsers accept
-		// input while msf still runs the command.
-		e.mu.Lock()
-		if e.consoles[operator] == oc {
-			// msfrpcd's web consoles do not echo commands. Store the echo
-			// in the engine buffer so the operator's browsers receive it
-			// on replay. Reuse the trailing idle prompt to avoid
-			// displaying it twice.
-			echo := oc.prompt + strings.TrimRight(p.Command, "\n") + "\n"
-			if oc.prompt != "" && bytes.HasSuffix(oc.out, []byte(oc.prompt)) {
-				oc.out = oc.out[:len(oc.out)-len(oc.prompt)]
-			}
-			oc.out = appendCapped(oc.out, []byte(echo))
-			e.bus.send(protocol.ConsoleOutputMsg{Type: protocol.KindConsoleOutput, Operator: operator, Data: echo})
-			oc.writePending = true
-			oc.writeGen++
+		return fn(r, p)
+	})
+}
+
+func cmdSIDVoid[P any](sid func(P) string, fn func(cmdReq, P) *protocol.ErrorBody) cmdSpec {
+	return cmdSID(sid, func(r cmdReq, p P) (json.RawMessage, *protocol.ErrorBody) { return nil, fn(r, p) })
+}
+
+func modRef(p protocol.ModuleRefParams) (string, string)      { return p.Type, p.Name }
+func execRef(p protocol.ModuleExecuteParams) (string, string) { return p.Type, p.Name }
+func checkRef(p protocol.ModuleCheckParams) (string, string)  { return p.Type, p.Name }
+func refSID(p protocol.SessionRefParams) string               { return p.SID }
+func fileSID(p protocol.SessionFileRefParams) string          { return p.SID }
+
+var commandHandlers = map[string]cmdSpec{
+	protocol.MethodConnect: cmdNoRPC(func(r cmdReq, p protocol.ConnectParams) (json.RawMessage, *protocol.ErrorBody) {
+		if p.Host == "" {
+			return nil, badParam("host is required")
 		}
-		e.mu.Unlock()
+		if !validPort(p.Port) {
+			return nil, badParam("port must be between 1 and 65535")
+		}
+		if eb := r.e.ConnectAs(r.ctx, p, r.operator); eb != nil {
+			return nil, eb
+		}
+		return mustJSON(r.e.snapshotConn()), nil
+	}),
+	protocol.MethodDisconnect: cmdRaw(true, func(r cmdReq) (json.RawMessage, *protocol.ErrorBody) {
+		r.e.DisconnectAs(r.operator)
 		return nil, nil
-
-	case protocol.MethodConsoleTabs:
-		var p protocol.ConsoleTabsParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
+	}),
+	protocol.MethodTeamChat: cmdNoRPCVoid(func(r cmdReq, p protocol.TeamChatParams) *protocol.ErrorBody {
+		text := strings.TrimSpace(p.Text)
+		if text == "" {
+			return badParam("text is required")
 		}
-		oc, eb := e.consoleFor(ctx, operator)
+		if len([]rune(text)) > chatMaxLen {
+			return badParam("message too long")
+		}
+		if r.operator == "" {
+			return badParam("chat needs an operator name")
+		}
+		r.e.eventfOpIn("", r.operator, protocol.LevelChat, "%s", text)
+		return nil
+	}),
+	protocol.MethodProfileList: cmdRaw(true, func(r cmdReq) (json.RawMessage, *protocol.ErrorBody) {
+		return mustJSON(r.e.profiles()), nil
+	}),
+	protocol.MethodReportHTML: cmdRaw(true, func(r cmdReq) (json.RawMessage, *protocol.ErrorBody) {
+		html, eb := r.e.reportDocument()
 		if eb != nil {
 			return nil, eb
 		}
-		tabs, err := oc.console.Tabs(ctx, p.Line)
+		return mustJSON(protocol.ReportPayload{HTML: html}), nil
+	}),
+	protocol.MethodConsoleWrite: cmdVoid(func(r cmdReq, p protocol.ConsoleWriteParams) *protocol.ErrorBody {
+		if p.Command == "" {
+			return badParam("command is required")
+		}
+		return r.e.consoleWrite(r.ctx, r.operator, p.Command)
+	}),
+	protocol.MethodConsoleTabs: cmd(func(r cmdReq, p protocol.ConsoleTabsParams) (json.RawMessage, *protocol.ErrorBody) {
+		oc, eb := r.e.consoleFor(r.ctx, r.operator)
+		if eb != nil {
+			return nil, eb
+		}
+		tabs, err := oc.console.Tabs(r.ctx, p.Line)
 		if err != nil {
 			return nil, mapErr(err)
 		}
 		return mustJSON(tabs), nil
-
-	case protocol.MethodModuleInfo:
-		var p protocol.ModuleRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if eb := requireModuleRef(p.Type, p.Name); eb != nil {
-			return nil, eb
-		}
-		return e.loadModuleMeta(ctx, rpc, p.Type, p.Name, false)
-
-	case protocol.MethodModuleOptions:
-		var p protocol.ModuleRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if eb := requireModuleRef(p.Type, p.Name); eb != nil {
-			return nil, eb
-		}
-		return e.loadModuleMeta(ctx, rpc, p.Type, p.Name, true)
-
-	case protocol.MethodPayloads:
-		var p protocol.ModuleRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if eb := requireModuleRef(p.Type, p.Name); eb != nil {
-			return nil, eb
-		}
+	}),
+	protocol.MethodModuleInfo: cmdMod(modRef, func(r cmdReq, p protocol.ModuleRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.loadModuleMeta(r.ctx, r.rpc, p.Type, p.Name, false)
+	}),
+	protocol.MethodModuleOptions: cmdMod(modRef, func(r cmdReq, p protocol.ModuleRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.loadModuleMeta(r.ctx, r.rpc, p.Type, p.Name, true)
+	}),
+	protocol.MethodPayloads: cmdMod(modRef, func(r cmdReq, p protocol.ModuleRefParams) (json.RawMessage, *protocol.ErrorBody) {
 		key := p.Type + "/" + p.Name
-		if cached := e.cachedModuleData(&e.modPayloadsCache, key); cached != nil {
+		if cached := r.e.cachedModuleData(&r.e.modPayloadsCache, key); cached != nil {
 			return cached, nil
 		}
-		payloads, err := gomsf.NewModuleManager(rpc).CompatiblePayloads(ctx, p.Name)
+		payloads, err := msfrpc.CompatiblePayloadsFor(r.ctx, r.rpc, msfrpc.ModuleType(p.Type), p.Name)
 		if err != nil {
 			return nil, mapErr(err)
 		}
 		raw := mustJSON(payloads)
-		e.storeModuleData(&e.modPayloadsCache, rpc, key, raw)
+		r.e.storeModuleData(&r.e.modPayloadsCache, r.rpc, key, raw)
 		return raw, nil
-
-	case protocol.MethodModuleExecute:
-		var p protocol.ModuleExecuteParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if eb := requireModuleRef(p.Type, p.Name); eb != nil {
-			return nil, eb
-		}
-		return e.moduleExecute(ctx, rpc, operator, ws, p)
-
-	case protocol.MethodModuleCheck:
-		var p protocol.ModuleCheckParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if eb := requireModuleRef(p.Type, p.Name); eb != nil {
-			return nil, eb
-		}
-		return e.moduleCheck(ctx, rpc, operator, ws, p)
-
-	case protocol.MethodSessionAttach:
-		var p protocol.SessionRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		if eb := e.attach(operator, p.SID); eb != nil {
-			return nil, eb
-		}
-		return nil, nil
-
-	case protocol.MethodSessionDetach:
-		var p protocol.SessionDetachParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		e.detach(operator, p.SID)
-		return nil, nil
-
-	case protocol.MethodSessionWrite:
-		var p protocol.SessionWriteParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
+	}),
+	protocol.MethodModuleExecute: cmdMod(execRef, func(r cmdReq, p protocol.ModuleExecuteParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.moduleExecute(r.ctx, r.rpc, r.operator, r.ws, p)
+	}),
+	protocol.MethodModuleCheck: cmdMod(checkRef, func(r cmdReq, p protocol.ModuleCheckParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.moduleCheck(r.ctx, r.rpc, r.operator, r.ws, p)
+	}),
+	protocol.MethodSessionAttach: cmdSIDVoid(refSID, func(r cmdReq, p protocol.SessionRefParams) *protocol.ErrorBody {
+		return r.e.attach(r.operator, p.SID)
+	}),
+	protocol.MethodSessionDetach: cmdVoid(func(r cmdReq, p protocol.SessionDetachParams) *protocol.ErrorBody {
+		r.e.detach(r.operator, p.SID)
+		return nil
+	}),
+	protocol.MethodSessionWrite: cmdSIDVoid(func(p protocol.SessionWriteParams) string { return p.SID }, func(r cmdReq, p protocol.SessionWriteParams) *protocol.ErrorBody {
 		if p.Data == "" {
-			return nil, badParam("data is required")
+			return badParam("data is required")
 		}
-		if eb := e.sessionWrite(ctx, p); eb != nil {
-			return nil, eb
-		}
-		return nil, nil
-
-	case protocol.MethodSessionStop:
-		var p protocol.SessionRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		if err := gomsf.NewSessionManager(rpc).Stop(ctx, p.SID); err != nil {
-			return nil, mapErr(err)
-		}
-		return nil, nil
-
-	case protocol.MethodSessionUpgrade:
-		var p protocol.SessionUpgradeParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
+		return r.e.sessionWrite(r.ctx, r.operator, r.ws, p)
+	}),
+	protocol.MethodSessionStop: cmdSIDVoid(refSID, func(r cmdReq, p protocol.SessionRefParams) *protocol.ErrorBody {
+		return mapErr(msfrpc.StopSession(r.ctx, r.rpc, p.SID))
+	}),
+	protocol.MethodSessionUpgrade: cmdSIDVoid(func(p protocol.SessionUpgradeParams) string { return p.SID }, func(r cmdReq, p protocol.SessionUpgradeParams) *protocol.ErrorBody {
 		if p.LHOST == "" {
-			return nil, badParam("lhost is required")
+			return badParam("lhost is required")
 		}
 		if !validPort(p.LPORT) {
-			return nil, badParam("lport must be between 1 and 65535")
+			return badParam("lport must be between 1 and 65535")
 		}
-		if eb := e.sessionUpgrade(ctx, operator, ws, p); eb != nil {
-			return nil, eb
-		}
-		return nil, nil
-
-	case protocol.MethodWorkspaceList:
-		names, err := gomsf.NewDbManager(rpc).Workspaces().List(ctx)
+		return r.e.sessionUpgrade(r.ctx, r.operator, r.ws, p)
+	}),
+	protocol.MethodWorkspaceList: cmdRaw(false, func(r cmdReq) (json.RawMessage, *protocol.ErrorBody) {
+		names, err := msfrpc.NewDB(r.rpc).Workspaces(r.ctx)
 		if err != nil {
 			return nil, mapErr(err)
 		}
 		return mustJSON(names), nil
-
-	case protocol.MethodWorkspaceSet:
-		var p protocol.WorkspaceSetParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+	}),
+	protocol.MethodWorkspaceSet: cmdVoid(func(r cmdReq, p protocol.WorkspaceSetParams) *protocol.ErrorBody {
 		if p.Name == "" {
-			return nil, badParam("name is required")
+			return badParam("name is required")
 		}
-		// refreshMu spans the whole transition including the workspace RPC:
-		// a periodic refresh that already read the old workspace must not
-		// commit its stale rows after the clear below, nor interleave its
-		// old-workspace page reads with the new workspace's
-		e.refreshMu.Lock()
-		defer e.refreshMu.Unlock()
-		e.mu.Lock()
-		startGen := e.gen
-		e.mu.Unlock()
-		if err := gomsf.NewDbManager(rpc).SetWorkspace(ctx, p.Name); err != nil {
-			return nil, mapErr(err)
-		}
-		// msf already switched: the connection says so and the old
-		// workspace's data must not survive a refresh that fails halfway.
-		// The generation guard keeps a link that was replaced mid-switch
-		// from having its fresh state cleared by this stale command.
-		e.mu.Lock()
-		if e.gen != startGen {
-			e.mu.Unlock()
-			return nil, notConnected()
-		}
-		e.conn.Workspace = p.Name
-		e.hosts = nil
-		e.services = nil
-		e.creds = nil
-		e.loot = nil
-		e.logfOp(operator, protocol.LevelInfo, "switched to workspace %s", p.Name)
-		e.bus.send(protocol.ConnectionUpdate(e.conn))
-		e.bus.send(protocol.HostsUpdate(nil))
-		e.bus.send(protocol.ServicesUpdate(nil))
-		e.bus.send(protocol.CredsUpdate(nil))
-		e.bus.send(protocol.LootUpdate(nil))
-		e.mu.Unlock()
-		// sessions, jobs and routes belong to the framework instance, not
-		// the workspace, and stay; a superseded refresh means the link died
-		// mid-switch and the teardown rebuilds state on its own
-		if err := e.refreshDBLocked(ctx); err != nil && !errors.Is(err, errSuperseded) {
-			return nil, mapErr(err)
-		}
-		return nil, nil
-
-	case protocol.MethodWorkspaceAdd:
-		var p protocol.WorkspaceSetParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		return r.e.workspaceSet(r.ctx, r.rpc, r.operator, p.Name)
+	}),
+	protocol.MethodWorkspaceAdd: cmdVoid(func(r cmdReq, p protocol.WorkspaceSetParams) *protocol.ErrorBody {
 		name := strings.TrimSpace(p.Name)
 		if !validWorkspaceName(name) {
-			return nil, badParam("workspace name must be 1-64 printable characters without control characters")
+			return badParam("workspace name must be 1-64 printable characters without control characters")
 		}
-		if err := gomsf.NewDbManager(rpc).Workspaces().Add(ctx, name); err != nil {
-			return nil, mapErr(err)
+		if err := msfrpc.NewDB(r.rpc).AddWorkspace(r.ctx, name); err != nil {
+			return mapErr(err)
 		}
-		e.eventfOpIn(ws, operator, protocol.LevelInfo, "workspace %s created", name)
-		return nil, nil
-
-	case protocol.MethodWorkspaceDelete:
-		var p protocol.WorkspaceSetParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		name := strings.TrimSpace(p.Name)
-		if name == "" {
-			return nil, badParam("name is required")
-		}
-		if name == "default" {
-			return nil, badParam("cannot delete the default workspace")
-		}
-		if name == ws {
-			return nil, badParam("switch away from workspace " + name + " before deleting it")
-		}
-		if err := gomsf.NewDbManager(rpc).Workspaces().Remove(ctx, name); err != nil {
-			return nil, mapErr(err)
-		}
-		e.eventfOpIn(ws, operator, protocol.LevelInfo, "workspace %s deleted", name)
-		return nil, nil
-
-	case protocol.MethodDBRefresh:
-		if err := e.refreshDB(ctx); err != nil {
-			return nil, mapErr(err)
-		}
-		return nil, nil
-
-	case protocol.MethodAttacksFind:
-		var p protocol.AttacksFindParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		r.e.eventfOpIn(r.ws, r.operator, protocol.LevelInfo, "workspace %s created", name)
+		return nil
+	}),
+	protocol.MethodWorkspaceDelete: cmdVoid(func(r cmdReq, p protocol.WorkspaceSetParams) *protocol.ErrorBody {
+		return r.e.workspaceDelete(r.ctx, r.rpc, r.operator, strings.TrimSpace(p.Name))
+	}),
+	protocol.MethodDBRefresh: cmdRaw(false, func(r cmdReq) (json.RawMessage, *protocol.ErrorBody) {
+		return nil, mapErr(r.e.refreshDB(r.ctx))
+	}),
+	protocol.MethodAttacksFind: cmd(func(r cmdReq, p protocol.AttacksFindParams) (json.RawMessage, *protocol.ErrorBody) {
 		if p.Host == "" {
 			return nil, badParam("host is required")
 		}
-		return e.attacksFind(p.Host)
-
-	case protocol.MethodHailMary:
-		var p protocol.HailMaryParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		return e.hailMary(ctx, operator, ws, p)
-
-	case protocol.MethodJobStop:
-		var p protocol.JobRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		return r.e.attacksFind(p.Host)
+	}),
+	protocol.MethodHailMary: cmd(func(r cmdReq, p protocol.HailMaryParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.hailMary(r.ctx, r.operator, r.ws, p)
+	}),
+	protocol.MethodJobStop: cmdVoid(func(r cmdReq, p protocol.JobRefParams) *protocol.ErrorBody {
 		if p.ID == "" {
-			return nil, badParam("id is required")
+			return badParam("id is required")
 		}
-		if err := gomsf.NewJobManager(rpc).Stop(ctx, p.ID); err != nil {
-			return nil, mapErr(err)
+		if err := msfrpc.StopJob(r.ctx, r.rpc, p.ID); err != nil {
+			return mapErr(err)
 		}
-		e.eventfOpIn(ws, operator, protocol.LevelInfo, "job %s stopped", p.ID)
-		return nil, nil
-
-	case protocol.MethodSessionRun:
-		var p protocol.SessionRunParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		r.e.eventfOpIn(r.ws, r.operator, protocol.LevelInfo, "job %s stopped", p.ID)
+		return nil
+	}),
+	protocol.MethodSessionRun: cmd(func(r cmdReq, p protocol.SessionRunParams) (json.RawMessage, *protocol.ErrorBody) {
 		if p.SID == "" || p.Command == "" {
 			return nil, badParam("sid and command are required")
 		}
-		return e.sessionRun(ctx, p)
-
-	case protocol.MethodSessionFsList:
-		var p protocol.SessionFsListParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		return e.sessionFsList(ctx, p)
-
-	case protocol.MethodSessionFileDownload:
-		var p protocol.SessionFileRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		return e.sessionFileDownload(ctx, p)
-
-	case protocol.MethodSessionFileUpload:
-		var p protocol.SessionFileUploadParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		return e.sessionFileUpload(ctx, p)
-
-	case protocol.MethodSessionScreenshot:
-		var p protocol.SessionFileRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		return e.sessionScreenshot(ctx, p)
-
-	case protocol.MethodSessionPost:
-		var p protocol.SessionPostParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		return r.e.sessionRun(r.ctx, p)
+	}),
+	protocol.MethodSessionFsList: cmdSID(func(p protocol.SessionFsListParams) string { return p.SID }, func(r cmdReq, p protocol.SessionFsListParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.sessionFsList(r.ctx, p)
+	}),
+	protocol.MethodSessionFileDownload: cmdSID(fileSID, func(r cmdReq, p protocol.SessionFileRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.sessionFileDownload(r.ctx, p)
+	}),
+	protocol.MethodSessionFileUpload: cmdSID(func(p protocol.SessionFileUploadParams) string { return p.SID }, func(r cmdReq, p protocol.SessionFileUploadParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.sessionFileUpload(r.ctx, p)
+	}),
+	protocol.MethodSessionScreenshot: cmdSID(fileSID, func(r cmdReq, p protocol.SessionFileRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.sessionScreenshot(r.ctx, p)
+	}),
+	protocol.MethodSessionPost: cmd(func(r cmdReq, p protocol.SessionPostParams) (json.RawMessage, *protocol.ErrorBody) {
 		if p.SID == "" || p.Module == "" {
 			return nil, badParam("sid and module are required")
 		}
-		return e.sessionPost(ctx, p)
-
-	case protocol.MethodSessionPostModules:
-		var p protocol.SessionRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.SID == "" {
-			return nil, badParam("sid is required")
-		}
-		return e.sessionPostModules(ctx, rpc, p.SID)
-
-	case protocol.MethodWebDelivery:
-		var p protocol.WebDeliveryParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		return e.webDelivery(ctx, rpc, operator, ws, p)
-
-	case protocol.MethodPayloadGenerate:
-		var p protocol.PayloadGenerateParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		return r.e.sessionPost(r.ctx, r.operator, r.ws, p)
+	}),
+	protocol.MethodSessionPostModules: cmdSID(refSID, func(r cmdReq, p protocol.SessionRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.sessionPostModules(r.ctx, r.rpc, p.SID)
+	}),
+	protocol.MethodWebDelivery: cmd(func(r cmdReq, p protocol.WebDeliveryParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.webDelivery(r.ctx, r.rpc, r.operator, r.ws, p)
+	}),
+	protocol.MethodPayloadGenerate: cmd(func(r cmdReq, p protocol.PayloadGenerateParams) (json.RawMessage, *protocol.ErrorBody) {
 		if p.Payload == "" || p.Format == "" {
 			return nil, badParam("payload and format are required")
 		}
-		return e.payloadGenerate(ctx, rpc, p)
-
-	case protocol.MethodHostAdd:
-		var p protocol.HostAddParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
+		return r.e.payloadGenerate(r.ctx, r.rpc, p)
+	}),
+	protocol.MethodHostAdd: cmdVoid(func(r cmdReq, p protocol.HostAddParams) *protocol.ErrorBody {
+		opts := dbHostOpts(r.ws, p.Address)
+		setNonEmpty(opts, "name", p.Name)
+		setNonEmpty(opts, "os_name", p.OSName)
+		setNonEmpty(opts, "comments", p.Comments)
+		return r.dbMutate(p.Address, msfrpc.DbReportHost, opts, protocol.LevelInfo, "host %s added", p.Address)
+	}),
+	protocol.MethodHostDelete: cmdVoid(func(r cmdReq, p protocol.HostRefParams) *protocol.ErrorBody {
+		if p.Workspace != "" && p.Workspace != r.ws {
+			return badParam("workspace changed; host deletion aborted")
 		}
-		if p.Address == "" {
-			return nil, badParam("address is required")
-		}
-		opts := map[string]interface{}{"host": p.Address}
-		if p.Name != "" {
-			opts["name"] = p.Name
-		}
-		if p.OSName != "" {
-			opts["os_name"] = p.OSName
-		}
-		if p.Comments != "" {
-			opts["comments"] = p.Comments
-		}
-		if _, err := rpc.Call(ctx, gomsf.DbReportHost, opts); err != nil {
-			return nil, mapErr(err)
-		}
-		e.eventfOpIn(ws, operator, protocol.LevelInfo, "host %s added", p.Address)
-		e.requestRefresh()
-		return nil, nil
-
-	case protocol.MethodHostDelete:
-		var p protocol.HostRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.Address == "" {
-			return nil, badParam("address is required")
-		}
-		if _, err := rpc.Call(ctx, gomsf.DbDelHost, map[string]interface{}{"host": p.Address}); err != nil {
-			return nil, mapErr(err)
-		}
-		e.eventfOpIn(ws, operator, protocol.LevelInfo, "host %s deleted", p.Address)
-		e.requestRefresh()
-		return nil, nil
-
-	case protocol.MethodServiceDelete:
-		var p protocol.ServiceRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.Host == "" || p.Port == 0 {
-			return nil, badParam("host and port are required")
-		}
-		return e.serviceDelete(ctx, rpc, operator, ws, p)
-
-	case protocol.MethodDBImport:
-		var p protocol.DBImportParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
+		return r.dbMutate(p.Address, msfrpc.DbDelHost, dbHostOpts(r.ws, p.Address), protocol.LevelInfo, "host %s deleted", p.Address)
+	}),
+	protocol.MethodHostNote: cmdVoid(func(r cmdReq, p protocol.HostNoteParams) *protocol.ErrorBody {
+		opts := dbHostOpts(r.ws, p.Address)
+		opts["comments"] = p.Comments
+		return r.dbMutate(p.Address, msfrpc.DbReportHost, opts, "", "")
+	}),
+	protocol.MethodDBImport: cmdVoid(func(r cmdReq, p protocol.DBImportParams) *protocol.ErrorBody {
 		if strings.TrimSpace(p.Data) == "" {
-			return nil, badParam("data is required")
+			return badParam("data is required")
 		}
-		if _, err := rpc.Call(ctx, gomsf.DbImportData, map[string]interface{}{"workspace": ws, "data": p.Data}); err != nil {
-			return nil, mapErr(err)
+		return r.dbMutate("ok", msfrpc.DbImportData, map[string]interface{}{"workspace": r.ws, "data": p.Data}, protocol.LevelSuccess, "scan data imported")
+	}),
+	protocol.MethodServiceDelete: cmd(func(r cmdReq, p protocol.ServiceRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		if !validConsoleHost(p.Host) {
+			return nil, badParam("invalid host")
 		}
-		e.eventfOpIn(ws, operator, protocol.LevelSuccess, "scan data imported")
-		e.requestRefresh()
-		return nil, nil
+		if !validPort(p.Port) {
+			return nil, badParam("port must be between 1 and 65535")
+		}
+		return r.e.serviceDelete(r.ctx, r.rpc, r.operator, r.ws, p)
+	}),
+	protocol.MethodCredAdd: cmd(func(r cmdReq, p protocol.CredAddParams) (json.RawMessage, *protocol.ErrorBody) {
+		if !validConsoleHost(p.Host) || p.User == "" {
+			return nil, badParam("valid host and user are required")
+		}
+		if p.Port != 0 && !validPort(p.Port) {
+			return nil, badParam("port must be between 1 and 65535")
+		}
+		return r.e.credAdd(r.ctx, r.rpc, r.operator, r.ws, p)
+	}),
+	protocol.MethodCredDelete: cmd(func(r cmdReq, p protocol.CredRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		if !validConsoleHost(p.Host) {
+			return nil, badParam("valid host is required")
+		}
+		if p.Port != 0 && !validPort(p.Port) {
+			return nil, badParam("port must be between 1 and 65535")
+		}
+		return r.e.credDelete(r.ctx, r.rpc, r.operator, r.ws, p)
+	}),
+	protocol.MethodLootDownload: cmd(func(r cmdReq, p protocol.LootRefParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.lootDownload(r.ctx, r.rpc, r.ws, p)
+	}),
+	protocol.MethodServicesScan: cmd(func(r cmdReq, p protocol.ServiceScanParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.servicesScan(r.ctx, r.operator, r.ws, p)
+	}),
+	protocol.MethodBruteStart: cmd(func(r cmdReq, p protocol.BruteParams) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.bruteStart(r.operator, r.ws, p)
+	}),
+	protocol.MethodOperationsCancel: cmdSpec{run: func(r cmdReq, raw json.RawMessage) (json.RawMessage, *protocol.ErrorBody) {
+		return r.e.operationsCancel(raw)
+	}},
+}
 
-	case protocol.MethodHostNote:
-		var p protocol.HostNoteParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.Address == "" {
-			return nil, badParam("address is required")
-		}
-		if _, err := rpc.Call(ctx, gomsf.DbReportHost, map[string]interface{}{"host": p.Address, "comments": p.Comments}); err != nil {
-			return nil, mapErr(err)
-		}
-		e.requestRefresh()
-		return nil, nil
-
-	case protocol.MethodCredAdd:
-		var p protocol.CredAddParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.Host == "" || p.User == "" {
-			return nil, badParam("host and user are required")
-		}
-		return e.credAdd(ctx, rpc, operator, ws, p)
-
-	case protocol.MethodCredDelete:
-		var p protocol.CredRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		if p.Host == "" {
-			return nil, badParam("host is required")
-		}
-		return e.credDelete(ctx, rpc, operator, ws, p)
-
-	case protocol.MethodLootDownload:
-		var p protocol.LootRefParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		return e.lootDownload(ctx, rpc, ws, p)
-
-	case protocol.MethodServicesScan:
-		var p protocol.ServiceScanParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		return e.servicesScan(ctx, operator, ws, p)
-
-	case protocol.MethodBruteStart:
-		var p protocol.BruteParams
-		if eb := parseParams(params, &p); eb != nil {
-			return nil, eb
-		}
-		return e.bruteStart(operator, ws, p)
-
-	case protocol.MethodOperationsCancel:
-		return e.operationsCancel(params)
+func (r cmdReq) dbMutate(reqField string, rpcMethod msfrpc.Method, opts map[string]interface{}, level, format string, args ...any) *protocol.ErrorBody {
+	if reqField == "" {
+		return badParam("address is required")
 	}
-	return nil, &protocol.ErrorBody{Code: protocol.CodeInternal, Message: "unreachable dispatch for " + method}
+	if _, err := r.rpc.Call(r.ctx, rpcMethod, opts); err != nil {
+		return mapErr(err)
+	}
+	if format != "" {
+		r.e.eventfOpIn(r.ws, r.operator, level, format, args...)
+	}
+	r.e.requestRefresh()
+	return nil
+}
+
+func dbHostOpts(ws, addr string) map[string]interface{} {
+	opts := map[string]interface{}{"host": addr}
+	setNonEmpty(opts, "workspace", ws)
+	return opts
+}
+
+func setNonEmpty(m map[string]interface{}, k, v string) {
+	if v != "" {
+		m[k] = v
+	}
+}
+
+func (e *Engine) Exec(ctx context.Context, operator, method string, params json.RawMessage) (json.RawMessage, *protocol.ErrorBody) {
+	spec, ok := commandHandlers[method]
+	if !ok {
+		return nil, &protocol.ErrorBody{Code: protocol.CodeUnknownMethod, Message: "no such method: " + method}
+	}
+	req := cmdReq{ctx: ctx, e: e, operator: operator}
+	if !spec.noRPC {
+		req.rpc, req.ws = e.dispatchScope()
+		if req.rpc == nil {
+			return nil, notConnected()
+		}
+	}
+	return spec.run(req, params)
+}
+
+func (e *Engine) consoleWrite(ctx context.Context, operator, command string) *protocol.ErrorBody {
+	oc, eb := e.consoleFor(ctx, operator)
+	if eb != nil {
+		return eb
+	}
+	cmdEcho := strings.TrimRight(strings.ReplaceAll(command, "\r", ""), "\n")
+	var echo, prevPrompt string
+	var prevPending, hadPrompt, echoed bool
+	var writeGen uint64
+	e.mu.Lock()
+	if e.consoles[operator] == oc {
+		prevPrompt, prevPending, echo = oc.prompt, oc.writePending, oc.prompt+cmdEcho+"\n"
+		if oc.prompt != "" && bytes.HasSuffix(oc.out, []byte(oc.prompt)) {
+			oc.out, hadPrompt = oc.out[:len(oc.out)-len(oc.prompt)], true
+		}
+		oc.out = appendCapped(oc.out, []byte(echo))
+		e.bus.send(protocol.ConsoleOutputMsg{Type: protocol.KindConsoleOutput, Operator: operator, Data: echo})
+		oc.writePending, oc.writeGen = true, oc.writeGen+1
+		writeGen, echoed = oc.writeGen, true
+	}
+	e.mu.Unlock()
+	if err := oc.console.Write(ctx, command); err != nil {
+		if echoed {
+			e.mu.Lock()
+			if e.consoles[operator] == oc {
+				if trimmed, cut := bytes.CutSuffix(oc.out, []byte(echo)); cut {
+					oc.out = trimmed
+					if hadPrompt && prevPrompt != "" {
+						oc.out = appendCapped(oc.out, []byte(prevPrompt))
+					}
+					e.bus.send(protocol.ConsoleUpdate(operator, &protocol.ConsoleState{Output: string(oc.out)}))
+				}
+				if oc.writeGen == writeGen {
+					oc.writePending = prevPending
+				}
+			}
+			e.mu.Unlock()
+		}
+		return mapErr(err)
+	}
+	oc.signalWake()
+	return nil
+}
+
+func (e *Engine) workspaceSet(ctx context.Context, rpc msfrpc.RPCCaller, operator, name string) *protocol.ErrorBody {
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	e.mu.Lock()
+	if e.rpc != rpc {
+		e.mu.Unlock()
+		return notConnected()
+	}
+	startGen := e.gen
+	e.mu.Unlock()
+	if err := msfrpc.NewDB(rpc).SetWorkspace(ctx, name); err != nil {
+		return mapErr(err)
+	}
+	e.mu.Lock()
+	if e.gen != startGen || e.rpc != rpc {
+		e.mu.Unlock()
+		return notConnected()
+	}
+	e.conn.Workspace, e.hosts, e.services, e.creds, e.loot = name, nil, nil, nil, nil
+	e.logfOp(operator, protocol.LevelInfo, "switched to workspace %s", name)
+	e.bus.send(protocol.ConnectionUpdate(e.conn))
+	e.bus.send(protocol.HostsUpdate(nil))
+	e.bus.send(protocol.ServicesUpdate(nil))
+	e.bus.send(protocol.CredsUpdate(nil))
+	e.bus.send(protocol.LootUpdate(nil))
+	e.mu.Unlock()
+	if err := e.refreshDBLocked(ctx, true); err != nil && !errors.Is(err, errSuperseded) {
+		return mapErr(err)
+	}
+	return nil
+}
+
+func (e *Engine) workspaceDelete(ctx context.Context, rpc msfrpc.RPCCaller, operator, name string) *protocol.ErrorBody {
+	if name == "" {
+		return badParam("name is required")
+	}
+	if name == "default" {
+		return badParam("cannot delete the default workspace")
+	}
+	e.refreshMu.Lock()
+	defer e.refreshMu.Unlock()
+	e.mu.Lock()
+	if e.rpc != rpc {
+		e.mu.Unlock()
+		return notConnected()
+	}
+	currentWS := e.conn.Workspace
+	e.mu.Unlock()
+	if name == currentWS {
+		return badParam("switch away from workspace " + name + " before deleting it")
+	}
+	if err := msfrpc.NewDB(rpc).RemoveWorkspace(ctx, name); err != nil {
+		return mapErr(err)
+	}
+	e.eventfOpIn(currentWS, operator, protocol.LevelInfo, "workspace %s deleted", name)
+	return nil
 }
 
 func notConnected() *protocol.ErrorBody {
@@ -555,35 +491,28 @@ func mapErr(err error) *protocol.ErrorBody {
 	if err == nil {
 		return nil
 	}
+	code := protocol.CodeInternal
 	switch {
-	case errors.Is(err, gomsf.ErrRPC):
-		return &protocol.ErrorBody{Code: protocol.CodeRPC, Message: err.Error()}
-	case errors.Is(err, gomsf.ErrUnexpectedResponse):
-		return &protocol.ErrorBody{Code: protocol.CodeUnexpected, Message: err.Error()}
-	case errors.Is(err, gomsf.ErrConsoleNotFound):
-		return &protocol.ErrorBody{Code: protocol.CodeUnexpected, Message: err.Error()}
-	case errors.Is(err, gomsf.ErrCommandTimeout):
-		return &protocol.ErrorBody{Code: protocol.CodeTimeout, Message: err.Error()}
-	case errors.Is(err, gomsf.ErrSessionNotFound):
-		return &protocol.ErrorBody{Code: protocol.CodeSessionNotFound, Message: err.Error()}
-	case errors.Is(err, gomsf.ErrInvalidOption):
-		return &protocol.ErrorBody{Code: protocol.CodeInvalidOption, Message: err.Error()}
-	case errors.Is(err, gomsf.ErrNotAuthenticated):
-		return &protocol.ErrorBody{Code: protocol.CodeNotConnected, Message: err.Error()}
+	case errors.Is(err, msfrpc.ErrRPC):
+		code = protocol.CodeRPC
+	case errors.Is(err, msfrpc.ErrUnexpectedResponse), errors.Is(err, msfrpc.ErrConsoleNotFound):
+		code = protocol.CodeUnexpected
+	case errors.Is(err, msfrpc.ErrCommandTimeout), errors.Is(err, context.DeadlineExceeded):
+		code = protocol.CodeTimeout
+	case errors.Is(err, msfrpc.ErrSessionNotFound):
+		code = protocol.CodeSessionNotFound
+	case errors.Is(err, msfrpc.ErrInvalidOption):
+		code = protocol.CodeInvalidOption
+	case errors.Is(err, msfrpc.ErrNotAuthenticated), errors.Is(err, errNotConnected), errors.Is(err, errSuperseded):
+		code = protocol.CodeNotConnected
 	case errors.Is(err, errConsoleLineBreak):
-		return &protocol.ErrorBody{Code: protocol.CodeBadParams, Message: err.Error()}
-	case errors.Is(err, errNotConnected):
-		return &protocol.ErrorBody{Code: protocol.CodeNotConnected, Message: err.Error()}
-	default:
-		return &protocol.ErrorBody{Code: protocol.CodeInternal, Message: err.Error()}
+		code = protocol.CodeBadParams
 	}
+	return &protocol.ErrorBody{Code: code, Message: err.Error()}
 }
 
-func validWorkspaceName(name string) bool {
-	if name == "" || len([]rune(name)) > 64 {
-		return false
-	}
-	for _, r := range name {
+func isPrintableToken(s string) bool {
+	for _, r := range s {
 		if r < 0x20 || r == 0x7f {
 			return false
 		}
@@ -591,26 +520,10 @@ func validWorkspaceName(name string) bool {
 	return true
 }
 
-func knownMethod(method string) bool {
-	switch method {
-	case protocol.MethodConsoleWrite, protocol.MethodConsoleTabs,
-		protocol.MethodModuleInfo, protocol.MethodModuleOptions, protocol.MethodPayloads,
-		protocol.MethodModuleExecute, protocol.MethodModuleCheck,
-		protocol.MethodSessionAttach, protocol.MethodSessionDetach,
-		protocol.MethodSessionWrite, protocol.MethodSessionStop, protocol.MethodSessionUpgrade,
-		protocol.MethodWorkspaceList, protocol.MethodWorkspaceSet,
-		protocol.MethodWorkspaceAdd, protocol.MethodWorkspaceDelete, protocol.MethodDBRefresh,
-		protocol.MethodAttacksFind, protocol.MethodHailMary,
-		protocol.MethodJobStop, protocol.MethodSessionRun, protocol.MethodPayloadGenerate,
-		protocol.MethodSessionFsList, protocol.MethodSessionFileDownload,
-		protocol.MethodSessionFileUpload, protocol.MethodSessionScreenshot,
-		protocol.MethodSessionPost, protocol.MethodSessionPostModules, protocol.MethodWebDelivery,
-		protocol.MethodHostAdd, protocol.MethodHostDelete, protocol.MethodServiceDelete,
-		protocol.MethodDBImport, protocol.MethodHostNote, protocol.MethodCredAdd,
-		protocol.MethodCredDelete, protocol.MethodLootDownload,
-		protocol.MethodServicesScan, protocol.MethodBruteStart,
-		protocol.MethodOperationsCancel:
-		return true
-	}
-	return false
+func validConsoleHost(host string) bool {
+	return host != "" && !strings.HasPrefix(host, "-") && isPrintableToken(host)
+}
+
+func validWorkspaceName(name string) bool {
+	return name != "" && len([]rune(name)) <= 64 && isPrintableToken(name)
 }

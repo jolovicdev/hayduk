@@ -1,218 +1,174 @@
-import { Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { DataTable } from "../components/DataTable";
 import { Modal } from "../components/modal";
 import { openContextMenuFor } from "../components/contextmenu";
-import { campaignState, credsByHostMemo, servicesByHostMemo, sessionsByHostMemo } from "../stores/store";
+import { connection, credsByHostMemo, hosts as storeHosts, servicesByHostMemo, sessionsByHostMemo } from "../stores/store";
 import { ws } from "../ws/singleton";
-import { flash } from "../statusflash";
+import { MAX_WS_COMMAND_BYTES, encodeCommandFrame } from "../ws/client";
 import type { HostState } from "../protocol/types";
 import { formatRhosts } from "../components/graph/selection";
 import { serviceOpen } from "./serviceState";
+import { formatOs } from "./os";
 import { errorMessage } from "../errors";
+import { Btn, DialogFooter, Field, createSubmit, runFlash } from "./form";
+
+type HostModal = { kind: "add" } | { kind: "import" } | { kind: "host-note"; host: HostState } | null;
 
 export function HostsView(props: {
-  onInspect: (addr: string) => void;
-  selected: () => ReadonlySet<string>;
-  onToggleSelect: (addr: string, additive: boolean) => void;
-  onSelectMany: (addrs: string[]) => void;
-  onScan: (target: string) => void;
-  onLogin: (hosts: string[]) => void;
-  onBrute: (hosts: string[]) => void;
-  onHailMary: (hosts: string[]) => void;
-  onDeleteMany: (hosts: string[]) => void;
+  onInspect: (addr: string) => void; selected: () => ReadonlySet<string>;
+  onToggleSelect: (addr: string, additive: boolean) => void; onSelectMany: (addrs: string[]) => void;
+  onScan: (target: string) => void; onLogin: (hosts: string[]) => void;
+  onBrute: (hosts: string[]) => void; onHailMary: (hosts: string[]) => void; onDeleteMany: (hosts: string[]) => void;
 }) {
-  const hosts = createMemo(() => campaignState().hosts);
-  const rows = createMemo(() => hosts()
+  const connected = () => connection().status === "connected";
+  const rows = createMemo(() => storeHosts()
     .filter((h): h is HostState => !!h)
     .sort((a, b) => a.address.localeCompare(b.address, undefined, { numeric: true })));
   const serviceCounts = createMemo(() => {
     const counts = new Map<string, number>();
-    for (const [hostAddr, list] of servicesByHostMemo()) {
-      let n = 0;
-      for (const s of list) {
-        if (serviceOpen(s)) n++;
-      }
-      if (n > 0) counts.set(hostAddr, n);
+    for (const [addr, list] of servicesByHostMemo()) {
+      const n = list.filter(serviceOpen).length;
+      if (n > 0) counts.set(addr, n);
     }
     return counts;
   });
   const selectedList = createMemo(() => rows().filter(r => props.selected().has(r.address)).map(r => r.address));
   const allSelected = () => rows().length > 0 && selectedList().length === rows().length;
-  const [adding, setAdding] = createSignal(false);
-  const [importing, setImporting] = createSignal(false);
-  const [noteFor, setNoteFor] = createSignal<HostState | null>(null);
+
+  const [modal, setModal] = createSignal<HostModal>(null);
   const [address, setAddress] = createSignal("");
   const [name, setName] = createSignal("");
   const [osName, setOsName] = createSignal("");
   const [note, setNote] = createSignal("");
   const [importData, setImportData] = createSignal("");
-  const [error, setError] = createSignal("");
-  const [busy, setBusy] = createSignal(false);
+  const form = createSubmit();
+  const noteHost = () => { const m = modal(); return m?.kind === "host-note" ? m.host : undefined; };
 
-  async function submit(method: string, params: unknown, close: () => void) {
-    setBusy(true);
-    setError("");
-    try {
-      await ws.command(method, params);
-      close();
-    } catch (e) {
-      setError(errorMessage(e));
-    } finally {
-      setBusy(false);
-    }
+  function openModal(next: HostModal) {
+    form.clear();
+    if (next?.kind === "add") { setAddress(""); setName(""); setOsName(""); }
+    else if (next?.kind === "import") setImportData("");
+    else if (next?.kind === "host-note") setNote(next.host.comments ?? "");
+    setModal(next);
   }
+  const closeModal = () => openModal(null);
+  const submitCmd = (method: string, params: unknown) =>
+    void form.run(async () => { await ws.command(method, params); closeModal(); });
+
+  const bulkActions: [string, string, string, (addrs: string[]) => void, boolean?][] = [
+    ["wifi-high", "Scan", "Scan services…", a => props.onScan(formatRhosts(a))],
+    ["key", "Lateral", "Login / Pass the Hash…", a => props.onLogin(a)],
+    ["password", "Brute", "Brute force logins…", a => props.onBrute(a)],
+    ["fire", "Hail Mary", "Hail Mary…", a => props.onHailMary(a)],
+    ["x", "Delete", "Delete", a => props.onDeleteMany(a), true],
+  ];
 
   return (
     <div class="svcwrap">
       <div class="pane-bar">
         <Show when={rows().length > 0}>
-          <button class="tbtn" onClick={() => props.onSelectMany(allSelected() ? [] : rows().map(r => r.address))}>
-            <i aria-hidden="true" class="ph ph-check"></i>{allSelected() ? "Clear selection" : "Select all"}
-          </button>
+          <Btn cls="tbtn" icon="check" label={allSelected() ? "Clear selection" : "Select all"}
+            onClick={() => props.onSelectMany(allSelected() ? [] : rows().map(r => r.address))} />
         </Show>
         <Show when={selectedList().length > 1}>
           <span class="opchip">{selectedList().length} selected</span>
-          <button class="tbtn" onClick={() => props.onScan(formatRhosts(selectedList()))}>
-            <i aria-hidden="true" class="ph ph-wifi-high"></i>Scan
-          </button>
-          <button class="tbtn" onClick={() => props.onLogin(selectedList())}>
-            <i aria-hidden="true" class="ph ph-key"></i>Lateral
-          </button>
-          <button class="tbtn" onClick={() => props.onBrute(selectedList())}>
-            <i aria-hidden="true" class="ph ph-password"></i>Brute
-          </button>
-          <button class="tbtn" onClick={() => props.onHailMary(selectedList())}>
-            <i aria-hidden="true" class="ph ph-fire"></i>Hail Mary
-          </button>
-          <button class="tbtn" onClick={() => props.onDeleteMany(selectedList())}>
-            <i aria-hidden="true" class="ph ph-x"></i>Delete
-          </button>
+          <For each={bulkActions}>{([icon, label, , fn]) => (
+            <Btn cls="tbtn" icon={icon} label={label} disabled={!connected()} onClick={() => fn(selectedList())} />
+          )}</For>
         </Show>
         <span class="spacer" style="flex:1"></span>
-        <button class="tbtn" onClick={() => setImporting(true)}>
-          <i aria-hidden="true" class="ph ph-download-simple"></i>Import scan
-        </button>
-        <button class="tbtn primary" onClick={() => setAdding(true)}>
-          <i aria-hidden="true" class="ph ph-plus"></i>Add host
-        </button>
+        <Btn cls="tbtn" icon="download-simple" label="Import scan" disabled={!connected()} onClick={() => openModal({ kind: "import" })} />
+        <Btn cls="tbtn primary" icon="plus" label="Add host" disabled={!connected()} onClick={() => openModal({ kind: "add" })} />
       </div>
       <DataTable
-        rows={rows()}
-        rowKey={(r) => r.address}
-        selectedRow={(r) => props.selected().has(r.address)}
-        emptyTitle="No hosts"
-        emptyIcon="graph"
-        empty="Discover hosts, import a scan, or add a host by hand."
+        rows={rows()} rowKey={(r) => r.address} selectedRow={(r) => props.selected().has(r.address)}
+        emptyTitle="No hosts" emptyIcon="graph" empty="Discover hosts, import a scan, or add a host by hand."
         onRowClick={(r) => props.onInspect(r.address)}
         onRowContextMenu={(r, e) => {
-          if (selectedList().length > 1 && props.selected().has(r.address)) {
-            const addrs = selectedList();
-            openContextMenuFor(e, [
+          const addrs = selectedList();
+          if (addrs.length > 1 && props.selected().has(r.address)) {
+            return openContextMenuFor(e, [
               { head: `${addrs.length} hosts selected`, sub: formatRhosts(addrs) },
-              { icon: "wifi-high", label: "Scan services…", fn: () => props.onScan(formatRhosts(addrs)) },
-              { icon: "key", label: "Login / Pass the Hash…", fn: () => props.onLogin(addrs) },
-              { icon: "password", label: "Brute force logins…", fn: () => props.onBrute(addrs) },
-              { icon: "fire", label: "Hail Mary…", fn: () => props.onHailMary(addrs) },
-              { sep: true },
-              { icon: "x", label: `Delete ${addrs.length} hosts`, danger: true, fn: () => props.onDeleteMany(addrs) },
+              ...(connected() ? bulkActions.flatMap(([icon, , menuLabel, fn, danger]) => [
+                ...(danger ? [{ sep: true }] : []),
+                { icon, label: danger ? `Delete ${addrs.length} hosts` : menuLabel, danger, fn: () => fn(addrs) },
+              ]) : []),
             ]);
-            return;
           }
           openContextMenuFor(e, [
             { head: r.name || r.address, sub: r.address },
             { icon: "info", label: "Inspect host", fn: () => props.onInspect(r.address) },
-            { icon: "file-code", label: "Edit note…", fn: () => { setNote(r.comments ?? ""); setNoteFor(r); } },
-            { sep: true },
-            { icon: "x", label: "Delete host", danger: true, fn: () => {
-              ws.command("db.host_delete", { address: r.address })
-                .catch((err: any) => flash(err?.message ?? "host delete failed"));
-            } },
+            ...(connected() ? [
+              { icon: "file-code", label: "Edit note…", fn: () => openModal({ kind: "host-note", host: r }) },
+              { sep: true },
+              { icon: "x", label: "Delete host", danger: true, fn: () => runFlash(ws.command("db.host_delete", { address: r.address }), "host delete failed") },
+            ] : []),
           ]);
         }}
         columns={[
-          {
-            key: "pick", label: "", width: "36px",
-            render: (r) => (
-              <input
-                type="checkbox"
-                checked={props.selected().has(r.address)}
-                aria-label={`Select host ${r.address}`}
-                onClick={(e) => e.stopPropagation()}
-                onChange={() => props.onToggleSelect(r.address, true)}
-              />
-            ),
-          },
+          { key: "pick", label: "", width: "36px", render: (r) => (
+            <input type="checkbox" checked={props.selected().has(r.address)} aria-label={`Select host ${r.address}`}
+              onClick={(e) => e.stopPropagation()} onChange={() => props.onToggleSelect(r.address, true)} />
+          ) },
           { key: "address", label: "Host", mono: true, render: (r) => <b>{r.address}</b> },
           { key: "name", label: "Name" },
-          { key: "osName", label: "OS", render: (r) => <span class="dim">{[r.osName, r.osFlavor, r.osVersion].filter(Boolean).join(" ") || "unknown"}</span> },
+          { key: "osName", label: "OS", render: (r) => <span class="dim">{formatOs(r)}</span> },
           { key: "services", label: "Services", mono: true, render: (r) => String(serviceCounts().get(r.address) ?? 0) },
           { key: "access", label: "Access", render: (r) => {
-            const sessions = sessionsByHostMemo().get(r.address)?.length ?? 0;
-            const creds = credsByHostMemo().get(r.address)?.length ?? 0;
-            return sessions > 0 ? <span class="st">{sessions} session{sessions === 1 ? "" : "s"}</span>
-              : creds > 0 ? <span class="amb">login found</span>
-              : <span class="dim">none</span>;
+            const s = sessionsByHostMemo().get(r.address)?.length ?? 0;
+            const c = credsByHostMemo().get(r.address)?.length ?? 0;
+            return s > 0 ? <span class="st">{s} session{s === 1 ? "" : "s"}</span>
+              : c > 0 ? <span class="amb">login found</span> : <span class="dim">none</span>;
           } },
         ]}
       />
-      <Show when={adding()}>
-        <Modal title="Add host" onClose={() => setAdding(false)} width="440px">
-          <div class="mform">
-            <label class="field"><b>Address</b>
-              <input value={address()} onInput={(e) => setAddress(e.currentTarget.value)} placeholder="10.0.0.5" autocomplete="off" /></label>
-            <label class="field"><b>Name</b>
-              <input value={name()} onInput={(e) => setName(e.currentTarget.value)} autocomplete="off" /></label>
-            <label class="field"><b>Operating system</b>
-              <input value={osName()} onInput={(e) => setOsName(e.currentTarget.value)} placeholder="Linux" autocomplete="off" /></label>
-          </div>
-          <Show when={error()}><p class="merror">{error()}</p></Show>
-          <div class="mbtns">
-            <button class="abtn" disabled={busy() || !address().trim()}
-              onClick={() => void submit("db.host_add",
-                { address: address().trim(), name: name().trim(), osName: osName().trim() },
-                () => setAdding(false))}>
-              {busy() ? "Adding…" : "Add host"}
-            </button>
-          </div>
-        </Modal>
-      </Show>
-      <Show when={importing()}>
-        <Modal title="Import scan results" onClose={() => setImporting(false)} width="560px">
-          <p>Paste Nmap XML or a Nessus export. Metasploit imports hosts and services into the active workspace.</p>
-          <textarea value={importData()} rows={10}
-            onInput={(e) => setImportData(e.currentTarget.value)}
-            placeholder="<nmaprun>…</nmaprun>" spellcheck={false} />
-          <input type="file" accept=".xml,.nessus,.nmap" style="margin-top:10px"
-            onChange={(e) => {
-              const file = e.currentTarget.files?.[0];
-              if (file) void file.text().then(setImportData);
-            }} />
-          <Show when={error()}><p class="merror">{error()}</p></Show>
-          <div class="mbtns">
-            <button class="abtn" disabled={busy() || !importData().trim()}
-              onClick={() => void submit("db.import", { data: importData() }, () => setImporting(false))}>
-              {busy() ? "Importing…" : "Import"}
-            </button>
-          </div>
-        </Modal>
-      </Show>
-      <Show when={noteFor()}>
-        {(h) => (
-          <Modal title={`Note for ${h().address}`} onClose={() => setNoteFor(null)} width="460px">
-            <textarea value={note()} rows={5}
-              onInput={(e) => setNote(e.currentTarget.value)}
-              placeholder="What should the next operator know about this host?" />
-            <Show when={error()}><p class="merror">{error()}</p></Show>
-            <div class="mbtns">
-              <button class="abtn" disabled={busy()}
-                onClick={() => void submit("db.host_note",
-                  { address: h().address, comments: note() }, () => setNoteFor(null))}>
-                {busy() ? "Saving…" : "Save note"}
-              </button>
+      <Show when={modal()}>{(m) => (
+        <Modal
+          title={m().kind === "add" ? "Add host" : m().kind === "import" ? "Import scan results" : `Note for ${noteHost()?.address ?? ""}`}
+          onClose={closeModal} width={m().kind === "import" ? "560px" : m().kind === "host-note" ? "460px" : "440px"}
+        >
+          <Show when={m().kind === "add"}>
+            <div class="mform">
+              <Field label="Address"><input value={address()} onInput={(e) => setAddress(e.currentTarget.value)} placeholder="10.0.0.5" autocomplete="off" /></Field>
+              <Field label="Name"><input value={name()} onInput={(e) => setName(e.currentTarget.value)} autocomplete="off" /></Field>
+              <Field label="Operating system"><input value={osName()} onInput={(e) => setOsName(e.currentTarget.value)} placeholder="Linux" autocomplete="off" /></Field>
             </div>
-          </Modal>
-        )}
-      </Show>
+            <DialogFooter error={form.error()} busy={form.busy()} label="Add host" busyLabel="Adding…" submitClass="abtn"
+              disabled={!connected() || !address().trim()}
+              onSubmit={() => submitCmd("db.host_add", { address: address().trim(), name: name().trim(), osName: osName().trim() })} />
+          </Show>
+          <Show when={m().kind === "import"}>
+            <p>Paste Nmap XML or a Nessus export. Metasploit imports hosts and services into the active workspace.</p>
+            <textarea value={importData()} rows={10} onInput={(e) => setImportData(e.currentTarget.value)} placeholder="<nmaprun>…</nmaprun>" spellcheck={false} />
+            <input type="file" accept=".xml,.nessus,.nmap" style="margin-top:10px" onChange={(e) => {
+              const file = e.currentTarget.files?.[0];
+              e.currentTarget.value = "";
+              if (!file) return;
+              if (file.size > MAX_WS_COMMAND_BYTES) return form.setError("Scan import file exceeds the 8 MiB WebSocket message limit.");
+              form.clear();
+              file.text().then(text => {
+                if (encodeCommandFrame(Number.MAX_SAFE_INTEGER, "db.import", { data: text }).bytes > MAX_WS_COMMAND_BYTES) {
+                  return form.setError("Scan import exceeds the 8 MiB WebSocket message limit after encoding.");
+                }
+                setImportData(text);
+              }).catch(err => form.setError(errorMessage(err) || "Could not read file."));
+            }} />
+            <DialogFooter error={form.error()} busy={form.busy()} label="Import" busyLabel="Importing…" submitClass="abtn"
+              disabled={!connected() || !importData().trim()} onSubmit={() => {
+                const data = importData();
+                if (encodeCommandFrame(Number.MAX_SAFE_INTEGER, "db.import", { data }).bytes > MAX_WS_COMMAND_BYTES) {
+                  return form.setError("Scan import exceeds the 8 MiB WebSocket message limit after encoding.");
+                }
+                submitCmd("db.import", { data });
+              }} />
+          </Show>
+          <Show when={noteHost()}>{(h) => <>
+            <textarea value={note()} rows={5} onInput={(e) => setNote(e.currentTarget.value)} placeholder="What should the next operator know about this host?" />
+            <DialogFooter error={form.error()} busy={form.busy()} label="Save note" busyLabel="Saving…" submitClass="abtn"
+              disabled={!connected()} onSubmit={() => submitCmd("db.host_note", { address: h().address, comments: note() })} />
+          </>}</Show>
+        </Modal>
+      )}</Show>
     </div>
   );
 }

@@ -2,11 +2,12 @@ package engine
 
 import (
 	"context"
+	"maps"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -30,7 +31,7 @@ func TestSessionUsernameFromInfo(t *testing.T) {
 }
 
 func TestDaemonUsernamePlaceholderFallsBackToInfo(t *testing.T) {
-	s := &gomsf.Session{Username: "unknown", Info: "SSH msfadmin @ 172.18.0.3:2222"}
+	s := &msfrpc.Session{Username: "unknown", Info: "SSH msfadmin @ 172.18.0.3:2222"}
 	if got := daemonSessionUsername(s); got != "msfadmin" {
 		t.Fatalf("daemonSessionUsername = %q, want msfadmin", got)
 	}
@@ -43,15 +44,16 @@ func TestDaemonUsernamePlaceholderFallsBackToInfo(t *testing.T) {
 func TestSessionTargetHostFallbacks(t *testing.T) {
 	cases := []struct {
 		name string
-		in   *gomsf.Session
+		in   *msfrpc.Session
 		want string
 	}{
-		{"target wins", &gomsf.Session{TargetHost: "10.0.0.5", SessionHost: "10.0.0.6"}, "10.0.0.5"},
-		{"session host", &gomsf.Session{SessionHost: "10.0.0.6"}, "10.0.0.6"},
-		{"tunnel peer", &gomsf.Session{TunnelPeer: "10.0.0.5:4444"}, "10.0.0.5"},
-		{"composite tunnel peer", &gomsf.Session{TunnelPeer: "10.0.0.1:4444-10.0.0.5:1234"}, "10.0.0.5"},
-		{"ipv6 tunnel peer", &gomsf.Session{TunnelPeer: "[2001:db8::5]:4444"}, "2001:db8::5"},
-		{"description", &gomsf.Session{Desc: "Command shell session 1 opened (10.0.0.1:4444 -> 10.0.0.7:1234) at x"}, "10.0.0.7"},
+		{"target wins", &msfrpc.Session{TargetHost: "10.0.0.5", SessionHost: "10.0.0.6"}, "10.0.0.5"},
+		{"session host", &msfrpc.Session{SessionHost: "10.0.0.6"}, "10.0.0.6"},
+		{"tunnel peer", &msfrpc.Session{TunnelPeer: "10.0.0.5:4444"}, "10.0.0.5"},
+		{"composite tunnel peer", &msfrpc.Session{TunnelPeer: "10.0.0.1:4444-10.0.0.5:1234"}, "10.0.0.5"},
+		{"ipv6 tunnel peer", &msfrpc.Session{TunnelPeer: "[2001:db8::5]:4444"}, "2001:db8::5"},
+		{"hyphenated hostname tunnel peer", &msfrpc.Session{TunnelPeer: "web-01.internal:4444"}, "web-01.internal"},
+		{"description", &msfrpc.Session{Desc: "Command shell session 1 opened (10.0.0.1:4444 -> 10.0.0.7:1234) at x"}, "10.0.0.7"},
 	}
 	for _, tc := range cases {
 		if got := sessionTargetHost(tc.in); got != tc.want {
@@ -61,7 +63,7 @@ func TestSessionTargetHostFallbacks(t *testing.T) {
 }
 
 func TestSessionStateFillsIdentity(t *testing.T) {
-	st := sessionState("3", &gomsf.Session{
+	st := sessionState("3", &msfrpc.Session{
 		Type:       "shell",
 		Info:       "msfadmin @ sshbox (uid=1000)",
 		TunnelPeer: "172.18.0.1:4444-172.18.0.3:2222",
@@ -84,10 +86,10 @@ func TestReconcileSessionsEnrichesLateIdentity(t *testing.T) {
 	}
 	var mu sync.Mutex
 	fake := stdFake()
-	fake.set(gomsf.SessionList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionList, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		return live, nil
+		return maps.Clone(live), nil
 	})
 	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
 		OutputInterval: time.Hour, RefreshInterval: time.Hour})

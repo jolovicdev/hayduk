@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -21,12 +21,15 @@ func TestReportEscapesHostileStrings(t *testing.T) {
 	}}
 	e.services = []*protocol.ServiceState{{Host: "10.0.0.5", Port: 445, Proto: "tcp", Name: "smb", Info: `<img src=x onerror="pwn()">`}}
 	e.creds = []*protocol.CredState{{Host: "10.0.0.5", Port: 445, Service: "smb", User: "admin", Pass: "s3cret&#39;", Type: "password"}}
-	e.events = []*protocol.EventEntry{{Seq: 1, Time: time.Now().UTC(), Level: "info", Text: "discovered host <b>10.0.0.5</b>"}}
+	e.events = []*protocol.EventEntry{{Seq: 1, Time: time.Now().UTC(), Workspace: "labs", Level: "info", Text: "discovered host <b>10.0.0.5</b>"}}
 	e.mu.Unlock()
 
 	html, eb := e.reportDocument()
 	if eb != nil {
 		t.Fatalf("reportDocument: %+v", eb)
+	}
+	if !strings.Contains(html, `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">`) {
+		t.Errorf("report missing CSP meta tag")
 	}
 	for _, want := range []string{"&lt;script&gt;", "&lt;img src=x", "&lt;b&gt;10.0.0.5&lt;/b&gt;"} {
 		if !strings.Contains(html, want) {
@@ -76,19 +79,24 @@ func TestReportRetainsOperator(t *testing.T) {
 	}
 }
 
-// A report for one workspace excludes another workspace's events.
+// A report for one workspace excludes another workspace's events AND untagged events.
 func TestReportWorkspaceIsolation(t *testing.T) {
 	f := stdFake()
-	f.set(gomsf.DbSetWorkspace, func(...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbSetWorkspace, func(...interface{}) (interface{}, error) {
 		return map[string]interface{}{"result": "success"}, nil
 	})
-	f.set(gomsf.DbCurrentWorkspace, func(...interface{}) (interface{}, error) {
+	f.set(msfrpc.DbCurrentWorkspace, func(...interface{}) (interface{}, error) {
 		return map[string]interface{}{"workspace": "client-beta"}, nil
 	})
 	e := testEngine(t)
 	e.rpc = f
 	e.conn.Workspace = "client-alpha"
 	e.eventf(protocol.LevelInfo, "discovered host CLIENT_ALPHA_PRIVATE_HOST")
+	e.mu.Lock()
+	e.events = append(e.events, &protocol.EventEntry{
+		Seq: 999, Time: time.Now().UTC(), Level: protocol.LevelInfo, Text: "UNTAGGED_BOOTSTRAP_LOG",
+	})
+	e.mu.Unlock()
 	if _, err := e.Exec(context.Background(), "", protocol.MethodWorkspaceSet, json.RawMessage(`{"name":"client-beta"}`)); err != nil {
 		t.Fatal(err)
 	}
@@ -98,6 +106,9 @@ func TestReportWorkspaceIsolation(t *testing.T) {
 	}
 	if strings.Contains(doc, "CLIENT_ALPHA_PRIVATE_HOST") {
 		t.Fatal("client-beta report carries a client-alpha event")
+	}
+	if strings.Contains(doc, "UNTAGGED_BOOTSTRAP_LOG") {
+		t.Fatal("named workspace report leaked an untagged event")
 	}
 }
 
@@ -131,5 +142,73 @@ func TestReportSessionsScopedToWorkspace(t *testing.T) {
 		if strings.Contains(doc, leak) {
 			t.Fatalf("report leaks a session from another workspace: %s", leak)
 		}
+	}
+}
+
+func TestReportCrossWorkspaceSessionDoesNotSetAccess(t *testing.T) {
+	e := testEngine(t)
+	e.conn.Workspace = "client-beta"
+	e.hosts = []*protocol.HostState{{Address: "10.0.0.9"}}
+	e.sessions = map[string]*protocol.SessionState{
+		"1": {ID: "1", Type: "shell", TargetHost: "10.0.0.9", Workspace: "client-alpha", Username: "alpha-user"},
+	}
+	doc, err := e.reportDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(doc, `<span class="access yes">ACCESS</span>`) {
+		t.Fatal("cross-workspace session marked host as ACCESS")
+	}
+	if !strings.Contains(doc, `<div class="ledger-val">0</div><div class="ledger-lbl">Access</div>`) {
+		t.Fatal("cross-workspace session incremented AccessCount")
+	}
+}
+
+func TestReportSortingLevelAllowlistStateAndPortZero(t *testing.T) {
+	e := testEngine(t)
+	e.conn.Workspace = "labs"
+	e.hosts = []*protocol.HostState{
+		{Address: "10.0.0.10"},
+		{Address: "10.0.0.2"},
+	}
+	e.services = []*protocol.ServiceState{
+		{Host: "10.0.0.2", Port: 0, Proto: "tcp", State: "filtered", Name: "mystery"},
+		{Host: "10.0.0.2", Port: 80, Proto: "udp", State: "open", Name: "http3"},
+		{Host: "10.0.0.2", Port: 80, Proto: "tcp", State: "open", Name: "http"},
+	}
+	e.sessions = map[string]*protocol.SessionState{
+		"10": {ID: "10", Type: "shell", TargetHost: "10.0.0.2", Workspace: "labs"},
+		"2":  {ID: "2", Type: "shell", TargetHost: "10.0.0.2", Workspace: "labs"},
+	}
+	e.creds = []*protocol.CredState{
+		{Host: "10.0.0.2", Port: 0, Service: "ssh", User: "bob", Pass: "p", Type: "password"},
+	}
+	e.events = []*protocol.EventEntry{
+		{Seq: 1, Time: time.Now().UTC(), Workspace: "labs", Level: `bad" onclick="x`, Text: "hostile level"},
+	}
+	doc, err := e.reportDocument()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Index(doc, "10.0.0.2") > strings.Index(doc, "10.0.0.10") {
+		t.Fatal("hosts must sort numerically by IP")
+	}
+	if strings.Index(doc, ">http<") > strings.Index(doc, ">http3<") {
+		t.Fatal("services must sort by (Host, Port, Proto)")
+	}
+	if strings.Index(doc, `<td class="m">2</td>`) > strings.Index(doc, `<td class="m">10</td>`) {
+		t.Fatal("sessions must sort numerically")
+	}
+	if !strings.Contains(doc, `<span class="lvl lvl-info">info</span>`) {
+		t.Fatal("unknown event level must map to info")
+	}
+	if !strings.Contains(doc, `<td>filtered</td>`) {
+		t.Fatal("service state must be rendered")
+	}
+	if !strings.Contains(doc, `<td class="m">—</td>`) {
+		t.Fatal("port 0 must render as —")
+	}
+	if !strings.Contains(doc, `<div class="ledger-val">2</div><div class="ledger-lbl">Hosts</div>`) {
+		t.Fatal("HostCount mismatch")
 	}
 }

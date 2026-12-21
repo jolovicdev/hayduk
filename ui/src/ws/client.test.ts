@@ -146,4 +146,53 @@ describe("ws client", () => {
     expect(FakeSocket.instances).toHaveLength(2);
     vi.useRealTimers();
   });
+
+  it("isolates throwing message handlers from sibling handlers", () => {
+    const errSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const c = createWS();
+    const seen: string[] = [];
+    c.on("event", () => { throw new Error("boom"); });
+    c.on("event", (m) => seen.push(m.text));
+    FakeSocket.instances[0]!.message({ type: "event", seq: 1, level: "info", text: "survived" });
+    expect(seen).toEqual(["survived"]);
+    expect(errSpy).toHaveBeenCalledOnce();
+    errSpy.mockRestore();
+  });
+
+  it("exposes currentOperator reactively and stamps outgoing commands", async () => {
+    const { createEffect, createRoot } = await import("solid-js");
+    const { currentOperator, setOperator } = await import("./client");
+    setOperator("");
+    const observed: string[] = [];
+    const dispose = createRoot((d) => {
+      createEffect(() => {
+        observed.push(currentOperator());
+      });
+      return d;
+    });
+    const c = createWS();
+    FakeSocket.instances[0]!.open();
+    setOperator("ana");
+    const p1 = c.command("workspace.list");
+    FakeSocket.instances[0]!.message({ type: "response", id: 1, ok: true, data: [] });
+    await p1;
+    setOperator("");
+    const p2 = c.command("workspace.list");
+    FakeSocket.instances[0]!.message({ type: "response", id: 2, ok: true, data: [] });
+    await p2;
+    dispose();
+    expect(observed).toEqual(["", "ana", ""]);
+    expect(JSON.parse(FakeSocket.instances[0]!.sent[0]!).operator).toBe("ana");
+    expect("operator" in JSON.parse(FakeSocket.instances[0]!.sent[1]!)).toBe(false);
+  });
+
+  it("rejects commands exceeding the 8 MiB serialized WebSocket limit before sending", async () => {
+    const c = createWS();
+    const sock = FakeSocket.instances[0]!;
+    sock.open();
+    // 5 MiB of quotes fits raw under 7 MiB, but expands past 8 MiB after JSON escaping.
+    const data = '"'.repeat(5 * 1024 * 1024);
+    await expect(c.command("db.import", { data })).rejects.toMatchObject({ code: "bad_params" });
+    expect(sock.sent).toHaveLength(0);
+  });
 });

@@ -41,8 +41,14 @@ echo "[4/6] Checking --operators-file refuses group/world-readable permissions"
 BAD_OPS="$TMPDIR/operators-world.conf"
 printf 'alice=0123456789abcdef\n' > "$BAD_OPS"
 chmod 0644 "$BAD_OPS"
-if "$BIN" --team --listen 192.0.2.10:8787 --operators-file "$BAD_OPS" --no-persist --no-browser >/dev/null 2>&1; then
+BAD_OPS_ERR="$TMPDIR/ops.err"
+if "$BIN" --team --listen 192.0.2.10:8787 --operators-file "$BAD_OPS" --no-persist --no-browser >/dev/null 2>"$BAD_OPS_ERR"; then
     echo "FAIL: world-readable --operators-file should have been rejected" >&2
+    exit 1
+fi
+if ! grep -qE 'chmod 600|accessible to other users' "$BAD_OPS_ERR"; then
+    echo "FAIL: world-readable --operators-file error did not explain permissions:" >&2
+    cat "$BAD_OPS_ERR" >&2
     exit 1
 fi
 

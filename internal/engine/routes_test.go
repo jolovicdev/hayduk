@@ -3,12 +3,13 @@ package engine
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -55,7 +56,9 @@ func TestMaskToPrefix(t *testing.T) {
 		"255.255.255.252": "30",
 		"255.0.255.0":     "",
 		"255.255.255.253": "",
-		"ffff:ffff::":     "",
+		"ffff:ffff::":     "32",
+		"ffff:0:ffff::":   "",
+		"::":              "0",
 	}
 	for mask, want := range cases {
 		if got := maskToPrefix(mask); got != want {
@@ -64,17 +67,53 @@ func TestMaskToPrefix(t *testing.T) {
 	}
 }
 
+func TestParseRoutesIPv6ValidationAndDedup(t *testing.T) {
+	raw := "IPv6 Active Routing Table\n" +
+		"2001:db8::         ffff:ffff::        Session 2\n" +
+		"2001:db8::         ffff:0:ffff::      Session 2\n" +
+		"10.0.0.0           255.0.255.0        Session 1\n" +
+		"10.99.0.0          255.255.255.0      Session 1\n" +
+		"10.99.0.0          255.255.255.0      Session 1\n" +
+		"not-an-ip          255.255.255.0      Session 1\n" +
+		"10.0.0.0           not-a-mask         Session 1\n" +
+		"10.0.0.0           255.255.255.0      abc\n" +
+		"10.0.0.0           ffff:ffff::        Session 1\n"
+	routes := parseRoutes(raw)
+	if len(routes) != 4 {
+		t.Fatalf("got %d routes: %+v", len(routes), routes)
+	}
+	want := []protocol.RouteState{
+		{Subnet: "10.0.0.0/255.0.255.0", SessionID: "1"},
+		{Subnet: "10.99.0.0/24", SessionID: "1"},
+		{Subnet: "2001:db8::/32", SessionID: "2"},
+		{Subnet: "2001:db8::/ffff:0:ffff::", SessionID: "2"},
+	}
+	for i, w := range want {
+		if *routes[i] != w {
+			t.Errorf("route[%d] = %+v, want %+v", i, *routes[i], w)
+		}
+	}
+}
+
 func TestRoutePollIgnoresBusyPartialOutput(t *testing.T) {
 	fake := stdFake()
 	var consoles int32
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"id": string(rune('0' + atomic.AddInt32(&consoles, 1) - 1))}, nil
 	})
-	// first poll sees the full table; the next poll returns a busy half
-	// table first (msfrpcd still printing), then the rest that completes it
-	var polls int32
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	var routeWritten atomic.Bool
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
 		if len(args) > 0 && args[0] == "1" {
+			routeWritten.Store(true)
+		}
+		return map[string]interface{}{"wrote": true}, nil
+	})
+	// first poll sees the full table; the next poll returns a busy half
+	// table first (msfrpcd still printing), then the rest that completes it;
+	// a later empty idle read must not wipe valid routes
+	var polls int32
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 && args[0] == "1" && routeWritten.Load() {
 			switch atomic.AddInt32(&polls, 1) {
 			case 1:
 				return map[string]interface{}{"data": routeTable, "prompt": "msf > ", "busy": false}, nil
@@ -86,7 +125,7 @@ func TestRoutePollIgnoresBusyPartialOutput(t *testing.T) {
 				rest := "192.168.0.0        255.255.0.0        Session 3\n\nmsf > "
 				return map[string]interface{}{"data": rest, "prompt": "msf > ", "busy": false}, nil
 			default:
-				return map[string]interface{}{"data": routeTable, "prompt": "msf > ", "busy": false}, nil
+				return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
 			}
 		}
 		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
@@ -102,12 +141,12 @@ func TestRoutePollIgnoresBusyPartialOutput(t *testing.T) {
 	}
 	waitFor(t, func() bool { return len(e.State().Routes) == 2 })
 
-	// the busy poll and at least one full poll after it must settle without
-	// ever logging the half table as removals
-	waitFor(t, func() bool { return atomic.LoadInt32(&polls) >= 3 })
+	// the busy poll and empty idle reads after it must settle without
+	// ever logging the half table as removals or wiping valid routes
+	waitFor(t, func() bool { return atomic.LoadInt32(&polls) >= 5 })
 	for _, ev := range e.State().Events {
 		if ev != nil && strings.Contains(ev.Text, "route removed") {
-			t.Fatalf("busy partial table was parsed as removals: %s", ev.Text)
+			t.Fatalf("busy partial table or empty read was parsed as removals: %s", ev.Text)
 		}
 	}
 	if got := e.State().Routes; len(got) != 2 {
@@ -120,27 +159,27 @@ func TestRoutePollIgnoresBusyPartialOutput(t *testing.T) {
 func TestAutorouteJobEndKicksRoutePoll(t *testing.T) {
 	fake := stdFake()
 	var consoles int32
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"id": string(rune('0' + atomic.AddInt32(&consoles, 1) - 1))}, nil
 	})
 	var table atomic.Value
 	table.Store("[*] There are currently no routes defined.\n")
 	var routeWrites int32
-	fake.set(gomsf.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
 		if len(args) > 0 && args[0] == "1" {
 			atomic.AddInt32(&routeWrites, 1)
 		}
 		return map[string]interface{}{"wrote": true}, nil
 	})
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
-		if len(args) > 0 && args[0] == "1" {
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 && args[0] == "1" && atomic.LoadInt32(&routeWrites) > 0 {
 			return map[string]interface{}{"data": table.Load().(string), "prompt": "msf > ", "busy": false}, nil
 		}
 		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
 	})
 	var jobs atomic.Value
 	jobs.Store(map[string]interface{}{})
-	fake.set(gomsf.JobList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.JobList, func(args ...interface{}) (interface{}, error) {
 		return jobs.Load().(map[string]interface{}), nil
 	})
 
@@ -175,12 +214,19 @@ func TestAutorouteJobEndKicksRoutePoll(t *testing.T) {
 func TestRoutePollAssemblesChunkedTable(t *testing.T) {
 	fake := stdFake()
 	var consoles int32
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"id": string(rune('0' + atomic.AddInt32(&consoles, 1) - 1))}, nil
 	})
-	var polls int32
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	var routeWritten atomic.Bool
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
 		if len(args) > 0 && args[0] == "1" {
+			routeWritten.Store(true)
+		}
+		return map[string]interface{}{"wrote": true}, nil
+	})
+	var polls int32
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 && args[0] == "1" && routeWritten.Load() {
 			switch atomic.AddInt32(&polls, 1) {
 			case 1:
 				half := "IPv4 Active Routing Table\nSubnet Netmask Gateway\n" +
@@ -218,12 +264,12 @@ func TestRoutePollAssemblesChunkedTable(t *testing.T) {
 func TestRoutePollTracksChanges(t *testing.T) {
 	fake := stdFake()
 	var consoles int32
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"id": string(rune('0' + atomic.AddInt32(&consoles, 1) - 1))}, nil
 	})
 	var table atomic.Value
 	table.Store(routeTable)
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
 		if len(args) > 0 && args[0] == "1" { // route console, not the operator's
 			return map[string]interface{}{"data": table.Load().(string), "prompt": "msf > ", "busy": false}, nil
 		}
@@ -264,27 +310,27 @@ func TestRoutePollTracksChanges(t *testing.T) {
 func TestInlineAutorouteKicksRoutePoll(t *testing.T) {
 	fake := stdFake()
 	var consoles int32
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		id := atomic.AddInt32(&consoles, 1) - 1
 		return map[string]interface{}{"id": string(rune('0' + id))}, nil
 	})
 	var table atomic.Value
 	table.Store("[*] There are currently no routes defined.\n")
 	var routeWrites int32
-	fake.set(gomsf.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
 		if len(args) > 0 && args[0] == "1" {
 			atomic.AddInt32(&routeWrites, 1)
 		}
 		return map[string]interface{}{"wrote": true}, nil
 	})
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
 		if len(args) > 0 && args[0] == "1" {
 			return map[string]interface{}{"data": table.Load().(string), "prompt": "msf > ", "busy": false}, nil
 		}
 		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
 	})
-	fake.set(gomsf.ModuleInfo, okModuleInfo())
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleInfo, okModuleInfo())
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"SESSION": map[string]interface{}{"type": "integer", "required": true, "desc": "s"},
 			"CMD":     map[string]interface{}{"type": "string", "required": false, "desc": "c"},
@@ -292,9 +338,9 @@ func TestInlineAutorouteKicksRoutePoll(t *testing.T) {
 			"NETMASK": map[string]interface{}{"type": "address", "required": false, "desc": "m"},
 		}, nil
 	})
-	// inline run: job 0, no job events will ever fire for this launch
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
-		return map[string]interface{}{"job_id": 0, "uuid": "u-inline"}, nil
+	// inline run: job_id nil, no job events will ever fire for this launch
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+		return map[string]interface{}{"job_id": nil, "uuid": "u-inline"}, nil
 	})
 
 	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
@@ -312,4 +358,39 @@ func TestInlineAutorouteKicksRoutePoll(t *testing.T) {
 		t.Fatalf("autoroute execute: %+v", eb)
 	}
 	waitFor(t, func() bool { return len(e.State().Routes) == 2 })
+}
+
+func TestRouteLoopRecreatesDestroyedConsole(t *testing.T) {
+	fake := stdFake()
+	var created int32
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+		n := atomic.AddInt32(&created, 1)
+		return map[string]interface{}{"id": fmt.Sprintf("%d", n-1)}, nil
+	})
+	var failedOnce atomic.Bool
+	fake.set(msfrpc.ConsoleWrite, func(args ...interface{}) (interface{}, error) {
+		// Console "1" is the initial route console; simulate msfrpcd destroying it once.
+		if len(args) > 0 && args[0] == "1" && failedOnce.CompareAndSwap(false, true) {
+			return map[string]interface{}{"result": "failure"}, nil
+		}
+		return map[string]interface{}{"wrote": true}, nil
+	})
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+		if len(args) > 0 && args[0] == "2" {
+			return map[string]interface{}{"data": routeTable, "prompt": "msf > ", "busy": false}, nil
+		}
+		return map[string]interface{}{"data": "", "prompt": "msf > ", "busy": false}, nil
+	})
+
+	e := New(Config{RPC: fake, SessionInterval: time.Hour, JobInterval: time.Hour,
+		OutputInterval: 5 * time.Millisecond, RefreshInterval: time.Hour,
+		RouteInterval: 15 * time.Millisecond})
+	t.Cleanup(e.Shutdown)
+	if err := e.Connect(context.Background(), protocol.ConnectParams{}); err != nil {
+		t.Fatalf("connect: %+v", err)
+	}
+	waitFor(t, func() bool { return len(e.State().Routes) == 2 })
+	if got := atomic.LoadInt32(&created); got < 3 {
+		t.Fatalf("expected recreated route console (>=3 creates), got %d", got)
+	}
 }

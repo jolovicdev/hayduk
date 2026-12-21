@@ -44,4 +44,12 @@ describe("events store team chat", () => {
     expect(events()[0]!.text).toBe("fresh");
     expect(eventGap()).toBe(false);
   });
+
+  it("preserves workspace on appended events when present", async () => {
+    const { appendEvent, events } = await loadEvents();
+    appendEvent({ type: "event", seq: 10, time: "", level: "info", text: "scoped", workspace: "acme" });
+    expect(events()[0]?.workspace).toBe("acme");
+    appendEvent({ type: "event", seq: 11, time: "", level: "info", text: "global" });
+    expect("workspace" in events()[0]!).toBe(false);
+  });
 });

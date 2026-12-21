@@ -19,6 +19,13 @@ describe("loginOptions", () => {
       .toEqual(["scanner/smb/smb_login", "windows/smb/psexec"]);
   });
 
+  it("matches service names case-insensitively", () => {
+    expect(loginOptions([{ port: 2222, name: "OpenSSH" }]).map(m => m.module))
+      .toEqual(["scanner/ssh/ssh_login", "multi/ssh/sshexec"]);
+    expect(loginOptions([{ port: 1445, name: "MICROSOFT-DS" }]).map(m => m.module))
+      .toEqual(["scanner/smb/smb_login", "windows/smb/psexec"]);
+  });
+
   it("matches on port when the service is unnamed", () => {
     expect(loginOptions([{ port: 22, name: "" }]).map(m => m.module))
       .toEqual(["scanner/ssh/ssh_login", "multi/ssh/sshexec"]);

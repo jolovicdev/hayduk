@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -41,15 +41,15 @@ func TestOperatorPresenceRefcount(t *testing.T) {
 
 func TestOperatorEventAttribution(t *testing.T) {
 	fake := stdFake()
-	fake.setList(gomsf.ModuleExploits, "modules", "windows/smb/x")
-	fake.setList(gomsf.ModulePayloads, "modules")
-	fake.set(gomsf.ModuleInfo, func(args ...interface{}) (interface{}, error) {
+	fake.setList(msfrpc.ModuleExploits, "modules", "windows/smb/x")
+	fake.setList(msfrpc.ModulePayloads, "modules")
+	fake.set(msfrpc.ModuleInfo, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"name": "x", "rank": "normal"}, nil
 	})
-	fake.set(gomsf.ModuleOptions, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleOptions, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{}, nil
 	})
-	fake.set(gomsf.ModuleExecute, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ModuleExecute, func(args ...interface{}) (interface{}, error) {
 		return map[string]interface{}{"job_id": 3, "uuid": "u"}, nil
 	})
 

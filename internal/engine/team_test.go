@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -39,11 +39,12 @@ func consoleCount(e *Engine) int {
 func TestTeamConsolesArePrivate(t *testing.T) {
 	fake := stdFake()
 	var mu sync.Mutex
+	danaCID := ""
 	danaOut := ""
-	fake.set(gomsf.ConsoleRead, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleRead, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		defer mu.Unlock()
-		if len(args) > 0 && args[0] == "2" { // dana's console, third created
+		if len(args) > 0 && danaCID != "" && args[0] == danaCID {
 			data := danaOut
 			danaOut = ""
 			return map[string]interface{}{"data": data, "prompt": "msf6 > ", "busy": false}, nil
@@ -57,6 +58,11 @@ func TestTeamConsolesArePrivate(t *testing.T) {
 	e.OperatorJoin("dana")
 	e.OperatorJoin("mile")
 	waitFor(t, func() bool { return consoleCount(e) == 3 }) // "", dana, mile
+	e.mu.Lock()
+	mu.Lock()
+	danaCID = e.consoles["dana"].console.CID
+	mu.Unlock()
+	e.mu.Unlock()
 
 	if _, eb := e.Exec(context.Background(), "dana", protocol.MethodConsoleWrite,
 		json.RawMessage(`{"command":"version\n"}`)); eb != nil {
@@ -108,14 +114,14 @@ func TestTeamConsoleLifecycleLinger(t *testing.T) {
 	var mu sync.Mutex
 	created := 0
 	destroyed := map[string]bool{}
-	fake.set(gomsf.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleCreate, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		id := created
 		created++
 		return map[string]interface{}{"id": strconv.Itoa(id)}, nil
 	})
-	fake.set(gomsf.ConsoleDestroy, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.ConsoleDestroy, func(args ...interface{}) (interface{}, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if len(args) > 0 {
@@ -204,7 +210,7 @@ func TestTeamAttachIsolationSharedTranscript(t *testing.T) {
 		t.Fatalf("attach broadcasts mis-scoped: %v", seen)
 	}
 
-	e.sessionOutput(nil, gomsf.Event{SessionID: "1", Data: "shared history\n"})
+	e.sessionOutput(nil, msfrpc.Event{SessionID: "1", Data: "shared history\n"})
 	waitFor(t, func() bool {
 		return strings.Contains(string(e.interactBufs["1"]), "shared history")
 	})
@@ -229,7 +235,7 @@ func TestTeamAttachIsolationSharedTranscript(t *testing.T) {
 	if !held || !mileHolds {
 		t.Fatal("dana's detach dropped mile's shared transcript")
 	}
-	e.sessionOutput(nil, gomsf.Event{SessionID: "1", Data: "still live\n"})
+	e.sessionOutput(nil, msfrpc.Event{SessionID: "1", Data: "still live\n"})
 	waitFor(t, func() bool {
 		return strings.Contains(string(e.interactBufs["1"]), "still live")
 	})
@@ -261,7 +267,7 @@ func TestTeamSessionCloseClearsAllViews(t *testing.T) {
 	e.mu.Lock()
 	mon := e.monitor
 	e.mu.Unlock()
-	e.sessionClosed(mon, gomsf.Event{SessionID: "1"})
+	e.sessionClosed(mon, msfrpc.Event{SessionID: "1"})
 
 	if e.InteractFor("dana") != nil || e.InteractFor("mile") != nil {
 		t.Fatal("session close left an operator view behind")
@@ -331,11 +337,12 @@ func TestTeamChat(t *testing.T) {
 func TestTeamSessionOpenAttribution(t *testing.T) {
 	fake := stdFake()
 	var listCalls int32
-	fake.set(gomsf.SessionList, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionList, func(args ...interface{}) (interface{}, error) {
 		atomic.AddInt32(&listCalls, 1)
 		return map[string]interface{}{}, nil
 	})
 	e := connectedEngine(t, fake)
+	e.requestRefresh()
 	// the connect-time sweep must take its snapshot before the synthetic
 	// open: a later snapshot would prune the session the daemon never lists
 	waitFor(t, func() bool { return atomic.LoadInt32(&listCalls) >= 2 })
@@ -348,7 +355,7 @@ func TestTeamSessionOpenAttribution(t *testing.T) {
 	e.mu.Lock()
 	mon := e.monitor
 	e.mu.Unlock()
-	e.sessionOpened(mon, gomsf.Event{SessionID: "1", Session: &gomsf.Session{
+	e.sessionOpened(mon, msfrpc.Event{SessionID: "1", Session: &msfrpc.Session{
 		Type: "shell", TargetHost: "10.0.0.9",
 		ViaExploit: "exploit/multi/ssh/sshexec", ExploitUUID: "uuid-1",
 	}})
@@ -382,7 +389,7 @@ func TestTeamLateJoinerGetsConsole(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var once sync.Once
-	fake.set(gomsf.DbLoots, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbLoots, func(args ...interface{}) (interface{}, error) {
 		once.Do(func() { close(entered) })
 		<-release
 		return map[string]interface{}{"loots": []interface{}{}}, nil
@@ -414,7 +421,7 @@ func TestTeamLateJoinerGetsConsole(t *testing.T) {
 // rejoin inside it keeps them.
 func TestTeamLingerReleasesAttachments(t *testing.T) {
 	fake := stdFake()
-	fake.set(gomsf.SessionList, func(...interface{}) (interface{}, error) {
+	fake.set(msfrpc.SessionList, func(...interface{}) (interface{}, error) {
 		return map[string]interface{}{
 			"1": map[string]interface{}{"type": "shell", "session_host": "10.0.0.1"},
 		}, nil

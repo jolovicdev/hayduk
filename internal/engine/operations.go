@@ -1,38 +1,23 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"sort"
+	"slices"
 	"strconv"
 	"time"
 
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
-// Operations are the engine's long-running tasks: a version scan, a login
-// spray, a Hail Mary. They are owned by the engine rather than the browser
-// command that started them, so closing the tab or reloading the page does
-// not abort them, every operator sees the progress, and a canceled operation
-// actually stops instead of merely hiding its dialog.
-//
-// One operation per kind runs at a time: two scans or two sprays at once
-// would only compete for the same daemon and console slots.
-const (
-	// operationHistoryCap bounds the finished operations kept in memory for
-	// the table. Running operations are always kept.
-	operationHistoryCap = 50
-)
+const operationHistoryCap = 50
 
 type operation struct {
 	st     protocol.OperationState
 	cancel context.CancelFunc
 }
 
-// beginOperation registers a running operation and returns its id and
-// context. The context is a child of the engine's run context, so a
-// disconnect ends the work as well. A nil error body means the operation
-// started; otherwise nothing was registered.
 func (e *Engine) beginOperation(kind, operator, ws, target string, start, total int) (string, context.Context, *protocol.ErrorBody) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -40,9 +25,7 @@ func (e *Engine) beginOperation(kind, operator, ws, target string, start, total 
 		return "", nil, notConnected()
 	}
 	if e.hasRunningOperationLocked(kind) {
-		return "", nil, &protocol.ErrorBody{
-			Code: protocol.CodeBusy, Message: "a " + kind + " operation is already running",
-		}
+		return "", nil, &protocol.ErrorBody{Code: protocol.CodeBusy, Message: "a " + kind + " operation is already running"}
 	}
 	if e.operations == nil {
 		e.operations = make(map[string]*operation)
@@ -63,8 +46,6 @@ func (e *Engine) beginOperation(kind, operator, ws, target string, start, total 
 	return id, ctx, nil
 }
 
-// hasRunningOperationLocked reports whether an operation of this kind is
-// still running. Callers hold e.mu.
 func (e *Engine) hasRunningOperationLocked(kind string) bool {
 	for _, op := range e.operations {
 		if op.st.Kind == kind && op.st.Status == protocol.OpRunning {
@@ -74,16 +55,12 @@ func (e *Engine) hasRunningOperationLocked(kind string) bool {
 	return false
 }
 
-// hasRunningOperation is hasRunningOperationLocked without the lock, for
-// command validation outside the dispatch hold.
 func (e *Engine) hasRunningOperation(kind string) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.hasRunningOperationLocked(kind)
 }
 
-// advanceOperation records progress. done < 0 leaves the counter alone;
-// an empty summary keeps the previous one.
 func (e *Engine) advanceOperation(id string, done int, summary string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -91,7 +68,7 @@ func (e *Engine) advanceOperation(id string, done int, summary string) {
 	if op == nil || op.st.Status != protocol.OpRunning {
 		return
 	}
-	if done >= 0 {
+	if done >= 0 && done > op.st.Done {
 		op.st.Done = done
 	}
 	if summary != "" {
@@ -100,30 +77,26 @@ func (e *Engine) advanceOperation(id string, done int, summary string) {
 	e.bus.send(protocol.OperationsUpdate(e.operationListLocked()))
 }
 
-// finishOperation moves a running operation to its terminal state. Calls
-// after the operation was canceled by a disconnect are ignored: the
-// teardown already recorded why it ended.
 func (e *Engine) finishOperation(id, status, summary string) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	op := e.operations[id]
 	if op == nil || op.st.Status != protocol.OpRunning {
+		e.mu.Unlock()
 		return
 	}
 	if status == protocol.OpDone && op.st.Total > 0 {
 		op.st.Done = op.st.Total
 	}
-	op.st.Status = status
-	op.st.Summary = summary
-	op.st.FinishedAt = time.Now().UTC()
+	op.st.Status, op.st.Summary, op.st.FinishedAt = status, summary, time.Now().UTC()
+	cancel := op.cancel
 	op.cancel = nil
 	e.bus.send(protocol.OperationsUpdate(e.operationListLocked()))
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
-// cancelOperation stops a running operation. The worker observes its
-// canceled context, stops at the next boundary, and records the canceled
-// status itself, so the operation stays visible as running until it really
-// stopped.
 func (e *Engine) cancelOperation(id string) *protocol.ErrorBody {
 	e.mu.Lock()
 	op := e.operations[id]
@@ -141,12 +114,9 @@ func (e *Engine) cancelOperation(id string) *protocol.ErrorBody {
 	return nil
 }
 
-// cancelOperationsLocked marks every running operation canceled because the
-// link they were working against is gone. The returned cancels must run
-// after e.mu is released. Callers hold e.mu.
 func (e *Engine) cancelOperationsLocked() []context.CancelFunc {
 	var cancels []context.CancelFunc
-	changed := false
+	now := time.Now().UTC()
 	for _, op := range e.operations {
 		if op.st.Status != protocol.OpRunning {
 			continue
@@ -155,41 +125,37 @@ func (e *Engine) cancelOperationsLocked() []context.CancelFunc {
 			cancels = append(cancels, op.cancel)
 			op.cancel = nil
 		}
-		op.st.Status = protocol.OpCanceled
-		op.st.Summary = "connection ended"
-		op.st.FinishedAt = time.Now().UTC()
-		changed = true
+		op.st.Status, op.st.Summary, op.st.FinishedAt = protocol.OpCanceled, "connection ended", now
 	}
-	if changed {
+	if len(cancels) > 0 {
 		e.bus.send(protocol.OperationsUpdate(e.operationListLocked()))
 	}
 	return cancels
 }
 
-// operationListLocked copies the operations newest first. Running
-// operations sort above finished ones so an active run is never pushed below
-// the fold by history.
 func (e *Engine) operationListLocked() []*protocol.OperationState {
 	out := make([]*protocol.OperationState, 0, len(e.operations))
 	for _, op := range e.operations {
 		st := op.st
 		out = append(out, &st)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		ri := out[i].Status == protocol.OpRunning
-		rj := out[j].Status == protocol.OpRunning
-		if ri != rj {
-			return ri
+	slices.SortStableFunc(out, func(a, b *protocol.OperationState) int {
+		if ra, rb := a.Status == protocol.OpRunning, b.Status == protocol.OpRunning; ra != rb {
+			if ra {
+				return -1
+			}
+			return 1
 		}
-		return out[i].StartedAt.After(out[j].StartedAt)
+		if c := b.StartedAt.Compare(a.StartedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.ID, a.ID)
 	})
 	return out
 }
 
-// pruneOperationsLocked drops the oldest finished operations beyond the
-// history cap. Callers hold e.mu.
 func (e *Engine) pruneOperationsLocked() {
-	finished := make([]*operation, 0, len(e.operations))
+	var finished []*operation
 	for _, op := range e.operations {
 		if op.st.Status != protocol.OpRunning {
 			finished = append(finished, op)
@@ -198,27 +164,24 @@ func (e *Engine) pruneOperationsLocked() {
 	if len(finished) <= operationHistoryCap {
 		return
 	}
-	sort.Slice(finished, func(i, j int) bool {
-		return finished[i].st.StartedAt.Before(finished[j].st.StartedAt)
+	slices.SortFunc(finished, func(a, b *operation) int {
+		return a.st.StartedAt.Compare(b.st.StartedAt)
 	})
 	for _, op := range finished[:len(finished)-operationHistoryCap] {
 		delete(e.operations, op.st.ID)
 	}
 }
 
-// operationByID returns a copy of one operation, for command responses.
 func (e *Engine) operationByID(id string) *protocol.OperationState {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	op := e.operations[id]
-	if op == nil {
-		return nil
+	if op := e.operations[id]; op != nil {
+		st := op.st
+		return &st
 	}
-	st := op.st
-	return &st
+	return nil
 }
 
-// operationsHandler is the operations.cancel dispatch arm.
 func (e *Engine) operationsCancel(params json.RawMessage) (json.RawMessage, *protocol.ErrorBody) {
 	var p protocol.OperationRefParams
 	if eb := parseParams(params, &p); eb != nil {

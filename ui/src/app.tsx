@@ -5,50 +5,43 @@ import { TopologyGraph } from "./components/TopologyGraph";
 import { Splitter } from "./components/Splitter";
 import { TopBar } from "./components/TopBar";
 import { NotebookDock } from "./components/NotebookDock";
-import { AppModals, type LaunchRequest } from "./views/AppModals";
+import { AppModals, type ModalState } from "./views/AppModals";
 import { ServicesView } from "./views/ServicesView";
 import { HostsView } from "./views/HostsView";
 import { Inspector } from "./views/Inspector";
 import { runningCount } from "./views/operations";
-import { boundIdentity, campaignState, protoMismatch, serverVersion, team as teamMode, wsStatus } from "./stores/store";
-import { attach, resetInteract } from "./stores/interact";
+import {
+  boundIdentity, connection as conn, creds, hosts, jobs, modules, operations, operators,
+  serverVersion, services, sessions, setTeamJoinError, setTeamReady, team as teamMode, teamReady,
+} from "./stores/store";
+import { attach, beginInteractSwitch } from "./stores/interact";
 import { markChatRead, unreadChat } from "./stores/events";
 import { ws } from "./ws/singleton";
-import { currentOperator } from "./ws/client";
-import { forgetOperator, restoreOperator, saveOperator } from "./ws/operator";
+import { currentOperator, setOperator } from "./ws/client";
+import { saveOperator } from "./ws/operator";
 import { flash } from "./statusflash";
 import { errorMessage } from "./errors";
-import { switchWorkspaceAction } from "./appActions";
+import { downloadBytes } from "./bytes";
+import { deleteHostsAction, switchWorkspaceAction } from "./appActions";
 import { formatRhosts, pruneHostSelection, toggleHostSelection } from "./components/graph/selection";
 import { DEFAULT_PANELS, clamp, clampNotebook, clampPanels, type PanelSizes } from "./stores/panels";
+
+type Stage = "topo" | "svc" | "hosts";
+const STAGE_KEYS: Record<string, Stage> = { "1": "topo", "2": "svc", "3": "hosts" };
 
 function loadPanels(): PanelSizes {
   try {
     const raw = localStorage.getItem("hayduk.panels");
     if (raw) return clampPanels(JSON.parse(raw), window.innerHeight);
-  } catch {
-    // corrupt sizes fall back to defaults
-  }
+  } catch { /* defaults */ }
   return { ...DEFAULT_PANELS };
 }
 
 export default function App() {
   const [tab, setTab] = createSignal("console");
-  const [stage, setStage] = createSignal<"topo" | "svc" | "hosts">("topo");
-  const [scanTarget, setScanTarget] = createSignal<string | undefined>(undefined);
+  const [stage, setStage] = createSignal<Stage>("topo");
   const [selectedHosts, setSelectedHosts] = createSignal<Set<string>>(new Set());
-  const [launch, setLaunch] = createSignal<LaunchRequest | null>(null);
-  const [scan, setScan] = createSignal<"discovery" | "services" | null>(null);
-  const [loginHosts, setLoginHosts] = createSignal<string[]>([]);
-  const [pivotSid, setPivotSid] = createSignal<string | undefined>(undefined);
-  const [findOpen, setFindOpen] = createSignal(false);
-  const [hailOpen, setHailOpen] = createSignal(false);
-  const [bruteOpen, setBruteOpen] = createSignal(false);
-  const [workspaceCreateOpen, setWorkspaceCreateOpen] = createSignal(false);
-  const [showAbout, setShowAbout] = createSignal(false);
-  const [showKeys, setShowKeys] = createSignal(false);
-  const [cmdOpen, setCmdOpen] = createSignal(false);
-  const [confirmTeamDisconnect, setConfirmTeamDisconnect] = createSignal(false);
+  const [modal, setModal] = createSignal<ModalState>(null);
   const [grid, setGrid] = createSignal(true);
   const [graphFocus, setGraphFocus] = createSignal(false);
   const [leftOpen, setLeftOpen] = createSignal(true);
@@ -56,39 +49,21 @@ export default function App() {
   const [nbMax, setNbMax] = createSignal(false);
   const [workspaces, setWorkspaces] = createSignal<string[]>([]);
   const [panels, setPanels] = createSignal(loadPanels());
-  const [operatorName, setOperatorName] = createSignal(restoreOperator());
-  const [operatorDraft, setOperatorDraft] = createSignal("");
+  const [switchingOperator, setSwitchingOperator] = createSignal(false);
+  const [operatorBusy, setOperatorBusy] = createSignal(false);
+  const [operatorDraft, setOperatorDraftRaw] = createSignal("");
+  const setOperatorDraft = (v: string) => { setTeamJoinError(""); setOperatorDraftRaw(v); };
 
-  function savePanels() {
-    localStorage.setItem("hayduk.panels", JSON.stringify(panels()));
-  }
-  function resizeLeft(dx: number) {
-    setPanels(p => ({ ...p, left: clamp(p.left + dx, 200, 560) }));
-  }
-  function resizeRight(dx: number) {
-    setPanels(p => ({ ...p, right: clamp(p.right - dx, 250, 640) }));
-  }
-  function resizeNotebook(_dx: number, dy: number) {
-    setPanels(p => ({ ...p, nb: clampNotebook(p.nb - dy, window.innerHeight) }));
-  }
-
-  const conn = createMemo(() => campaignState().connection);
+  const openModal = (m: Exclude<ModalState, null>) => setModal(m);
+  const closeModal = () => setModal(null);
+  const savePanels = () => { try { localStorage.setItem("hayduk.panels", JSON.stringify(panels())); } catch { /* ignore */ } };
   const connected = createMemo(() => conn().status === "connected");
-  const sessions = createMemo(() => campaignState().sessions);
-  const jobs = createMemo(() => campaignState().jobs);
-  const modules = createMemo(() => campaignState().modules);
-  const hosts = createMemo(() => campaignState().hosts);
-  const services = createMemo(() => campaignState().services);
-  const creds = createMemo(() => campaignState().creds);
-  const operators = createMemo(() => campaignState().operators ?? []);
   const liveCount = createMemo(() => Object.keys(sessions()).length);
   const jobCount = createMemo(() => Object.keys(jobs()).length);
-  const runningOps = createMemo(() => runningCount(campaignState().operations));
+  const runningOps = createMemo(() => runningCount(operations()));
   const totalModules = createMemo(() => {
     const m = modules();
-    if (!m) return 0;
-    return [m.exploits, m.auxiliary, m.post, m.payloads, m.encoders, m.nops, m.evasion]
-      .reduce((a, v) => a + (v?.length ?? 0), 0);
+    return m ? [m.exploits, m.auxiliary, m.post, m.payloads, m.encoders, m.nops, m.evasion].reduce((a, v) => a + (v?.length ?? 0), 0) : 0;
   });
 
   const selectedHostList = createMemo(() => [...selectedHosts()]);
@@ -96,21 +71,16 @@ export default function App() {
   const rhostsPrefill = createMemo(() => formatRhosts(selectedHostList()) || undefined);
 
   createEffect(() => {
-    const live = new Set(hosts().filter((h): h is NonNullable<typeof h> => !!h).map(h => h.address));
     const cur = selectedHosts();
     if (cur.size === 0) return;
-    let stale = false;
+    const live = new Set(hosts().filter((h): h is NonNullable<typeof h> => !!h).map(h => h.address));
     for (const addr of cur) {
-      if (!live.has(addr)) { stale = true; break; }
+      if (!live.has(addr)) { setSelectedHosts(pruneHostSelection(cur, live)); return; }
     }
-    if (stale) setSelectedHosts(pruneHostSelection(cur, live));
   });
 
   function selectHost(addr: string | undefined, additive = false) {
-    if (!addr) {
-      setSelectedHosts(new Set<string>());
-      return;
-    }
+    if (!addr) { setSelectedHosts(new Set<string>()); return; }
     setSelectedHosts(prev => toggleHostSelection(prev, addr, additive));
     if (!rightOpen()) setRightOpen(true);
   }
@@ -124,74 +94,26 @@ export default function App() {
     if (addrs.length > 0 && !rightOpen()) setRightOpen(true);
   }
 
-  async function deleteHosts(addrs: string[]) {
-    if (addrs.length === 0) return;
-    const results = await Promise.allSettled(
-      addrs.map(address => ws.command("db.host_delete", { address })),
-    );
-    const failed = results.filter(r => r.status === "rejected").length;
-    setSelectedHosts(prev => {
+  const showStage = (s: Stage) => { setNbMax(false); setStage(s); };
+  const showTab = (t: string) => { setGraphFocus(false); setTab(t); };
+  const fit = () => window.dispatchEvent(new CustomEvent("hayduk:fit"));
+  const zoom = (dir: number) => window.dispatchEvent(new CustomEvent("hayduk:zoom", { detail: { k: dir > 0 ? 1.2 : 1 / 1.2 } }));
+  const openScan = (mode: "discovery" | "services", target?: string) => openModal({ kind: "scanner", mode, target });
+  const openWithHosts = (kind: "hail" | "brute", addrs: string[]) => { selectManyHosts(addrs, false); openModal({ kind }); };
+
+  const deleteHosts = deleteHostsAction({
+    command: (method, params) => ws.command(method, params),
+    workspace: () => conn().workspace,
+    onDeleted: (succeeded) => setSelectedHosts(prev => {
       const next = new Set(prev);
-      for (const a of addrs) next.delete(a);
+      succeeded.forEach(a => next.delete(a));
       return next;
-    });
-    if (failed > 0) {
-      flash(`deleted ${addrs.length - failed} of ${addrs.length} hosts (${failed} failed)`);
-    } else {
-      flash(`deleted ${addrs.length} host${addrs.length === 1 ? "" : "s"}`);
-    }
-  }
+    }),
+    flash,
+  });
 
   function openInteract(sid: string) {
-    attach(sid).then(
-      () => { setGraphFocus(false); setTab("interact"); },
-      (e) => flash(errorMessage(e) || `could not attach to session ${sid}`),
-    );
-  }
-
-  function fit() {
-    window.dispatchEvent(new CustomEvent("hayduk:fit"));
-  }
-
-  function zoom(dir: number) {
-    window.dispatchEvent(new CustomEvent("hayduk:zoom", { detail: { k: dir > 0 ? 1.2 : 1 / 1.2 } }));
-  }
-
-  async function deleteWorkspace(name: string) {
-    try {
-      await ws.command("workspace.delete", { name });
-      flash(`deleted workspace ${name}`);
-    } catch (e) {
-      flash(errorMessage(e) || `could not delete workspace ${name}`);
-    }
-  }
-
-  async function openWorkspaceMenu(anchor: HTMLElement) {
-    if (!connected()) return;
-    try {
-      setWorkspaces(await ws.command<string[]>("workspace.list"));
-    } catch {
-      // workspace list needs a connected msf database
-    }
-    const rect = anchor.getBoundingClientRect();
-    const active = conn().workspace;
-    const deletable = workspaces().filter(w => w !== "default" && w !== active);
-    openContextMenu(rect.left, rect.bottom + 4, [
-      { head: "Workspaces", sub: "switch, create, or delete msf workspace" },
-      ...workspaces().map(w => ({
-        label: w,
-        icon: w === active ? "check" : undefined,
-        fn: () => void switchWorkspace(w),
-      })),
-      { sep: true },
-      { icon: "plus", label: "New workspace…", fn: () => setWorkspaceCreateOpen(true) },
-      ...deletable.map(w => ({
-        icon: "x",
-        label: `Delete "${w}"`,
-        danger: true,
-        fn: () => void deleteWorkspace(w),
-      })),
-    ]);
+    attach(sid).then(() => showTab("interact"), (e) => flash(errorMessage(e) || `could not attach to session ${sid}`));
   }
 
   const switchWorkspace = switchWorkspaceAction({
@@ -201,41 +123,72 @@ export default function App() {
   });
 
   createEffect(on(() => conn().workspace, () => setSelectedHosts(new Set<string>()), { defer: true }));
+  createEffect(() => { if (tab() === "events" && unreadChat() > 0) markChatRead(); });
 
-  function commitOperator() {
+  async function openWorkspaceMenu(anchor: HTMLElement) {
+    if (!connected()) return;
+    try {
+      const list = await ws.command<string[]>("workspace.list");
+      setWorkspaces(Array.isArray(list) ? list : []);
+    } catch { /* needs connected db */ }
+    const rect = anchor.getBoundingClientRect();
+    const active = conn().workspace;
+    openContextMenu(rect.left, rect.bottom + 4, [
+      { head: "Workspaces", sub: "switch, create, or delete msf workspace" },
+      ...workspaces().map(w => ({ label: w, icon: w === active ? "check" : undefined, fn: () => void switchWorkspace(w) })),
+      { sep: true },
+      { icon: "plus", label: "New workspace…", fn: () => openModal({ kind: "workspace" }) },
+      ...workspaces().filter(w => w !== "default" && w !== active).map(w => ({
+        icon: "x", label: `Delete "${w}"`, danger: true,
+        fn: () => void ws.command("workspace.delete", { name: w })
+          .then(() => flash(`deleted workspace ${w}`), (e) => flash(errorMessage(e) || `could not delete workspace ${w}`)),
+      })),
+    ]);
+  }
+
+  function cancelOperator() {
+    if (!teamReady()) return;
+    setTeamJoinError("");
+    setSwitchingOperator(false);
+  }
+
+  async function commitOperator() {
+    if (operatorBusy()) return;
     const name = operatorDraft().trim();
     if (!name) return;
-    if (name !== currentOperator()) resetInteract();
+    const prev = currentOperator();
+    setOperatorBusy(true);
+    setTeamJoinError("");
+    setOperator(name);
+    const interactSwitch = name !== prev ? beginInteractSwitch(name) : null;
+    try {
+      await ws.command("operator.join");
+    } catch (e) {
+      interactSwitch?.rollback();
+      if (currentOperator() === name) setOperator(prev);
+      setTeamJoinError(errorMessage(e) || `could not join as ${name}`);
+      return;
+    } finally {
+      setOperatorBusy(false);
+    }
+    interactSwitch?.commit();
     saveOperator(name);
-    setOperatorName(name);
-    void ws.command("operator.join").catch(() => {});
+    setTeamJoinError("");
+    setTeamReady(true);
+    setSwitchingOperator(false);
   }
 
   function disconnect() {
-    if (teamMode() && conn().status !== "disconnected") {
-      setConfirmTeamDisconnect(true);
-      return;
-    }
-    void ws.command("disconnect").catch(() => {});
+    if (teamMode() && conn().status !== "disconnected") openModal({ kind: "teamDisconnect" });
+    else void ws.command("disconnect").catch(() => {});
   }
-
-  createEffect(() => {
-    if (tab() === "events" && unreadChat() > 0) markChatRead();
-  });
 
   async function exportReport() {
     try {
       const res = await ws.command<{ html?: string }>("report.html");
-      if (typeof res?.html !== "string" || !res.html.trim()) {
-        throw new Error("server returned an empty report");
-      }
-      const blob = new Blob([res.html], { type: "text/html;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `hayduk-report-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.html`;
-      a.click();
-      URL.revokeObjectURL(url);
+      if (typeof res?.html !== "string" || !res.html.trim()) throw new Error("server returned an empty report");
+      downloadBytes(`hayduk-report-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.html`,
+        new TextEncoder().encode(res.html), "text/html;charset=utf-8");
       flash("report exported");
     } catch (e) {
       flash(errorMessage(e) || "report export failed");
@@ -243,99 +196,77 @@ export default function App() {
   }
 
   function runPaletteAction(action: string) {
-    if (action === "discover") setScan("discovery");
-    else if (action === "act:scan") setScan("services");
-    else if (action === "find") setFindOpen(true);
-    else if (action === "brute") setBruteOpen(true);
-    else if (action === "hail") setHailOpen(true);
+    if (action === "discover") openScan("discovery");
+    else if (action === "act:scan") openScan("services");
+    else if (action === "find" || action === "brute" || action === "hail") openModal({ kind: action });
     else if (action === "report") void exportReport();
-    else if (action === "focus") { setNbMax(false); setGraphFocus(!graphFocus()); }
+    else if (action === "focus") { setNbMax(false); setGraphFocus(v => !v); }
     else if (action === "fit") { setStage("topo"); fit(); }
-    else if (action.startsWith("stage:")) {
-      setNbMax(false);
-      setStage(action.slice(6) as "topo" | "svc" | "hosts");
-    } else if (action.startsWith("tab:")) {
-      setGraphFocus(false);
-      setTab(action.slice(4));
-    }
+    else if (action.startsWith("stage:")) showStage(action.slice(6) as Stage);
+    else if (action.startsWith("tab:")) showTab(action.slice(4));
   }
 
   onMount(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        const m = modal();
+        if (m && m.kind !== "cmd") return;
+        if (!m && document.querySelector('[role="dialog"], .modalback.show')) return;
         e.preventDefault();
-        setCmdOpen(v => !v);
+        setModal(cur => cur?.kind === "cmd" ? null : { kind: "cmd" });
         return;
       }
       if (e.key === "Escape") {
         closeContextMenu();
-        setShowAbout(false);
-        setShowKeys(false);
-        setCmdOpen(false);
+        setModal(m => m && (m.kind === "cmd" || m.kind === "about" || m.kind === "keys") ? null : m);
         return;
       }
-      const tag = document.activeElement?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-      if (e.key === "1") { setNbMax(false); setStage("topo"); }
-      else if (e.key === "2") { setNbMax(false); setStage("svc"); }
-      else if (e.key === "3") { setNbMax(false); setStage("hosts"); }
+      if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing) return;
+      const el = document.activeElement;
+      if (el && (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName) || (el instanceof HTMLElement && el.isContentEditable))) return;
+      if (document.querySelector('[role="dialog"]')) return;
+      if (STAGE_KEYS[e.key]) showStage(STAGE_KEYS[e.key]!);
       else if ((e.key === "f" || e.key === "F") && stage() === "topo") fit();
       else if (e.key === "[") setLeftOpen(v => !v);
       else if (e.key === "]") setRightOpen(v => !v);
     };
+    const onResize = () => setPanels(p => clampPanels(p, window.innerHeight));
     document.addEventListener("keydown", onKey);
-    onCleanup(() => document.removeEventListener("keydown", onKey));
+    window.addEventListener("resize", onResize);
+    onCleanup(() => {
+      document.removeEventListener("keydown", onKey);
+      window.removeEventListener("resize", onResize);
+    });
   });
+
+  const stageButtons: [Stage, string, string][] = [["topo", "graph", "Topology"], ["svc", "table", "Services"], ["hosts", "stack", "Hosts"]];
 
   return (
     <div
       class="app"
       classList={{
-        "graph-focused": graphFocus(),
-        "no-left": !leftOpen(),
-        "no-right": !rightOpen(),
-        "nb-max": nbMax() && !graphFocus(),
+        "graph-focused": graphFocus(), "no-left": !leftOpen(), "no-right": !rightOpen(), "nb-max": nbMax() && !graphFocus(),
       }}
-      style={{
-        "--w-left": `${panels().left}px`,
-        "--w-right": `${panels().right}px`,
-        "--h-nb": `${panels().nb}px`,
-      }}
+      style={{ "--w-left": `${panels().left}px`, "--w-right": `${panels().right}px`, "--h-nb": `${panels().nb}px` }}
     >
       <TopBar
-        conn={conn}
-        connected={connected}
-        hostCount={() => hosts().length}
-        serviceCount={() => services().length}
-        liveCount={liveCount}
-        credCount={() => creds().length}
-        teamMode={teamMode}
-        boundIdentity={boundIdentity}
-        operatorName={operatorName}
-        operators={operators}
-        leftOpen={leftOpen}
-        rightOpen={rightOpen}
-        grid={grid}
-        onDisconnect={disconnect}
-        onExportReport={() => void exportReport()}
-        onShowAbout={() => setShowAbout(true)}
-        onShowKeys={() => setShowKeys(true)}
-        onOpenScan={(mode) => setScan(mode)}
-        onOpenBrute={() => setBruteOpen(true)}
-        onOpenFind={() => setFindOpen(true)}
-        onOpenHail={() => setHailOpen(true)}
-        onOpenCmd={() => setCmdOpen(true)}
-        onStage={(s) => { setNbMax(false); setStage(s); }}
-        onTab={(t) => { setGraphFocus(false); setTab(t); }}
-        onToggleLeft={() => setLeftOpen(v => !v)}
-        onToggleRight={() => setRightOpen(v => !v)}
-        onToggleGrid={() => setGrid(v => !v)}
+        conn={conn} connected={connected}
+        hostCount={() => hosts().length} serviceCount={() => services().length}
+        liveCount={liveCount} credCount={() => creds().length}
+        teamMode={teamMode} boundIdentity={boundIdentity}
+        operatorName={currentOperator} operators={operators}
+        leftOpen={leftOpen} rightOpen={rightOpen} grid={grid}
+        onDisconnect={disconnect} onExportReport={() => void exportReport()}
+        onShowAbout={() => openModal({ kind: "about" })} onShowKeys={() => openModal({ kind: "keys" })}
+        onOpenScan={(mode) => openScan(mode)}
+        onOpenBrute={() => openModal({ kind: "brute" })} onOpenFind={() => openModal({ kind: "find" })}
+        onOpenHail={() => openModal({ kind: "hail" })} onOpenCmd={() => openModal({ kind: "cmd" })}
+        onStage={showStage} onTab={showTab}
+        onToggleLeft={() => setLeftOpen(v => !v)} onToggleRight={() => setRightOpen(v => !v)} onToggleGrid={() => setGrid(v => !v)}
         onSwitchOperator={() => {
-          const previous = currentOperator();
-          forgetOperator(localStorage);
-          resetInteract();
-          setOperatorName("");
-          setOperatorDraft(previous);
+          setTeamJoinError("");
+          setOperatorDraftRaw(currentOperator());
+          setSwitchingOperator(true);
         }}
         onOpenWorkspaces={(anchor) => void openWorkspaceMenu(anchor)}
       />
@@ -349,7 +280,7 @@ export default function App() {
             <i aria-hidden="true" class="ph ph-x"></i>
           </button>
         </div>
-        <ModuleTree onLaunch={(type, path) => setLaunch({ type, path, host: rhostsPrefill() })} />
+        <ModuleTree onLaunch={(type, path) => openModal({ kind: "launch", req: { type, path, host: rhostsPrefill() } })} />
       </aside>
 
       <main class="stage card">
@@ -360,15 +291,11 @@ export default function App() {
             </button>
           </Show>
           <div class="seg">
-            <button aria-pressed={stage() === "topo"} classList={{ on: stage() === "topo" }} onClick={() => setStage("topo")}>
-              <i aria-hidden="true" class="ph ph-graph"></i>Topology
-            </button>
-            <button aria-pressed={stage() === "svc"} classList={{ on: stage() === "svc" }} onClick={() => setStage("svc")}>
-              <i aria-hidden="true" class="ph ph-table"></i>Services
-            </button>
-            <button aria-pressed={stage() === "hosts"} classList={{ on: stage() === "hosts" }} onClick={() => setStage("hosts")}>
-              <i aria-hidden="true" class="ph ph-stack"></i>Hosts
-            </button>
+            {stageButtons.map(([id, icon, label]) => (
+              <button aria-pressed={stage() === id} classList={{ on: stage() === id }} onClick={() => setStage(id)}>
+                <i aria-hidden="true" class={`ph ph-${icon}`}></i>{label}
+              </button>
+            ))}
           </div>
           <span class="spacer"></span>
           <Show when={stage() === "topo"}>
@@ -378,7 +305,7 @@ export default function App() {
               <button class="zbtn" aria-label="Fit to view" onClick={fit} title="Fit graph to view (F)"><i aria-hidden="true" class="ph ph-corners-out"></i></button>
             </div>
           </Show>
-          <button class="graph-focus" aria-pressed={graphFocus()} onClick={() => { setNbMax(false); setGraphFocus(!graphFocus()); }}
+          <button class="graph-focus" aria-pressed={graphFocus()} onClick={() => { setNbMax(false); setGraphFocus(v => !v); }}
             aria-label={graphFocus() ? "Exit focus" : "Focus stage"}
             title={graphFocus() ? "Exit focus mode" : "Maximize stage and inspector"}>
             <i aria-hidden="true" class="ph ph-arrows-out-simple"></i><span class="focus-label">{graphFocus() ? "Exit focus" : "Focus"}</span>
@@ -391,25 +318,25 @@ export default function App() {
         </div>
         <div class="stagebody" classList={{ gridbg: stage() === "topo" && grid() }}>
           <div class="view" id="view-topo" hidden={stage() !== "topo"}>
-            <TopologyGraph selected={selectedHosts} onSelect={selectHost}
-              onSelectMany={selectManyHosts}
-              onInteract={openInteract}
+            <TopologyGraph
+              selected={selectedHosts} onSelect={selectHost} onSelectMany={selectManyHosts} onInteract={openInteract}
               onLaunch={(addrs) => {
                 selectManyHosts(addrs, false);
                 flash(`${addrs.length === 1 ? `host ${addrs[0]}` : `${addrs.length} hosts`} selected; launch a module from the tree or Ctrl+K`);
               }}
-              onLogin={(addrs) => { selectManyHosts(addrs, false); setLoginHosts(addrs); }}
-              onPivot={(sid) => setPivotSid(sid)}
-              onScanSubnet={(target) => { setScanTarget(target); setScan("services"); }}
-              onBrute={(addrs) => { selectManyHosts(addrs, false); setBruteOpen(true); }}
-              onHailMary={(addrs) => { selectManyHosts(addrs, false); setHailOpen(true); }}
-              onDeleteHosts={(addrs) => void deleteHosts(addrs)} />
+              onLogin={(addrs) => { selectManyHosts(addrs, false); openModal({ kind: "login", hosts: addrs }); }}
+              onPivot={(sid) => openModal({ kind: "pivot", sid })}
+              onScanSubnet={(target) => openScan("services", target)}
+              onBrute={(addrs) => openWithHosts("brute", addrs)}
+              onHailMary={(addrs) => openWithHosts("hail", addrs)}
+              onDeleteHosts={(addrs) => void deleteHosts(addrs)}
+            />
             <Show when={hosts().length === 0}>
               <div class="map-empty">
                 <div class="empty-symbol"><i aria-hidden="true" class="ph ph-graph"></i></div>
                 <h2>No hosts in workspace</h2>
                 <p>Run host discovery, import an Nmap/Nessus scan, or add a host manually.</p>
-                <button class="tbtn primary" disabled={!connected()} onClick={() => setScan("discovery")}>
+                <button class="tbtn primary" disabled={!connected()} onClick={() => openScan("discovery")}>
                   <i aria-hidden="true" class="ph ph-plus"></i>Discover hosts
                 </button>
               </div>
@@ -427,13 +354,12 @@ export default function App() {
           <div class="view" hidden={stage() !== "hosts"}>
             <HostsView
               onInspect={(addr) => { selectHost(addr); setStage("topo"); }}
-              selected={selectedHosts}
-              onToggleSelect={(addr, additive) => selectHost(addr, additive)}
+              selected={selectedHosts} onToggleSelect={selectHost}
               onSelectMany={(addrs) => selectManyHosts(addrs, false)}
-              onScan={(target) => { setScanTarget(target); setScan("services"); }}
-              onLogin={(addrs) => { selectManyHosts(addrs, false); setLoginHosts(addrs); }}
-              onBrute={(addrs) => { selectManyHosts(addrs, false); setBruteOpen(true); }}
-              onHailMary={(addrs) => { selectManyHosts(addrs, false); setHailOpen(true); }}
+              onScan={(target) => openScan("services", target)}
+              onLogin={(addrs) => { selectManyHosts(addrs, false); openModal({ kind: "login", hosts: addrs }); }}
+              onBrute={(addrs) => openWithHosts("brute", addrs)}
+              onHailMary={(addrs) => openWithHosts("hail", addrs)}
               onDeleteMany={(addrs) => void deleteHosts(addrs)}
             />
           </div>
@@ -445,11 +371,10 @@ export default function App() {
           <i aria-hidden="true" class="ph ph-target"></i>
           <span class="pt">Inspector</span>
           <Show when={selectedHostList().length > 0}>
-            <span class="pc">
-              {selectedHostList().length === 1 ? selectedHostList()[0] : `${selectedHostList().length} hosts`}
-            </span>
+            <span class="pc">{selectedHostList().length === 1 ? selectedHostList()[0] : `${selectedHostList().length} hosts`}</span>
           </Show>
-          <button class="ibtn" style={selectedHostList().length > 0 ? undefined : "margin-left:auto"} onClick={() => setRightOpen(false)} aria-label="Collapse inspector panel" title="Hide inspector (])">
+          <button class="ibtn" style={selectedHostList().length > 0 ? undefined : "margin-left:auto"}
+            onClick={() => setRightOpen(false)} aria-label="Collapse inspector panel" title="Hide inspector (])">
             <i aria-hidden="true" class="ph ph-x"></i>
           </button>
         </div>
@@ -458,111 +383,46 @@ export default function App() {
           onSelectOne={(addr) => selectHost(addr, false)}
           onClearSelection={() => selectHost(undefined, false)}
           onInteract={openInteract}
-          onLogin={setLoginHosts}
-          onPivot={setPivotSid}
-          onScan={(target) => { setScanTarget(target); setScan("services"); }}
-          onFindAttacks={(host) => { selectHost(host); setFindOpen(true); }}
-          onBrute={(addrs) => { selectManyHosts(addrs, false); setBruteOpen(true); }}
-          onHailMary={(addrs) => { selectManyHosts(addrs, false); setHailOpen(true); }}
+          onLogin={(h) => openModal({ kind: "login", hosts: h })}
+          onPivot={(sid) => openModal({ kind: "pivot", sid })}
+          onScan={(target) => openScan("services", target)}
+          onFindAttacks={(host) => { selectHost(host); openModal({ kind: "find" }); }}
+          onBrute={(addrs) => openWithHosts("brute", addrs)}
+          onHailMary={(addrs) => openWithHosts("hail", addrs)}
         />
       </aside>
 
       <NotebookDock
-        tab={tab}
-        onTab={setTab}
-        liveCount={liveCount}
-        jobCount={jobCount}
-        runningOps={runningOps}
-        maximized={() => nbMax() && !graphFocus()}
-        onToggleMaximize={() => setNbMax(v => !v)}
-        onInteract={openInteract}
-        onScanSubnet={(subnet) => { setScanTarget(subnet); setScan("services"); }}
+        tab={tab} onTab={setTab} liveCount={liveCount} jobCount={jobCount} runningOps={runningOps}
+        maximized={() => nbMax() && !graphFocus()} onToggleMaximize={() => setNbMax(v => !v)}
+        onInteract={openInteract} onScanSubnet={(subnet) => openScan("services", subnet)}
       />
 
       <footer class="status">
-        <i aria-hidden="true" class={`ph ${connected() ? "ph-wifi-high wifi" : "ph-wifi-slash wifi-off"}`}
-           title="RPC link to Metasploit"></i>
+        <i aria-hidden="true" class={`ph ${connected() ? "ph-wifi-high wifi" : "ph-wifi-slash wifi-off"}`} title="RPC link to Metasploit"></i>
         <span class={connected() ? "st-live" : ""}>
-          {connected()
-            ? `msfrpcd · metasploit ${conn().msfVersion}`
-            : conn().status === "reconnecting"
-              ? "reconnecting…"
-              : "disconnected"}
+          {connected() ? `msfrpcd · metasploit ${conn().msfVersion}` : conn().status === "reconnecting" ? "reconnecting…" : "disconnected"}
         </span>
-        <Show when={conn().host}>
-          <span class="addr">{conn().host}:{conn().port}</span>
-        </Show>
+        <Show when={conn().host}><span class="addr">{conn().host}:{conn().port}</span></Show>
         <span class="spacer"></span>
         <span id="statusflash" role="status"></span>
         <span class="spacer"></span>
         <span class="ver">HAYDUK {serverVersion() || "…"}</span>
       </footer>
 
-      <AppModals
-        conn={conn}
-        connected={connected}
-        sessions={sessions}
-        selectedHost={selectedHost}
-        selectedHosts={selectedHostList}
-        rhostsPrefill={rhostsPrefill}
-        scanTarget={scanTarget}
-        cmdOpen={cmdOpen}
-        hailOpen={hailOpen}
-        bruteOpen={bruteOpen}
-        findOpen={findOpen}
-        loginHosts={loginHosts}
-        pivotSid={pivotSid}
-        scan={scan}
-        launch={launch}
-        workspaceCreateOpen={workspaceCreateOpen}
-        showAbout={showAbout}
-        showKeys={showKeys}
-        teamMode={teamMode}
-        boundIdentity={boundIdentity}
-        operatorName={operatorName}
-        operatorDraft={operatorDraft}
-        confirmTeamDisconnect={confirmTeamDisconnect}
-        wsStatus={wsStatus}
-        protoMismatch={protoMismatch}
-        serverVersion={serverVersion}
-        onCloseCmd={() => setCmdOpen(false)}
-        onPaletteAction={runPaletteAction}
-        onSelectHostFromPalette={(addr) => { setNbMax(false); selectHost(addr); setStage("topo"); }}
-        onInteract={openInteract}
-        onLaunch={setLaunch}
-        onCloseHail={() => setHailOpen(false)}
-        onCloseBrute={() => setBruteOpen(false)}
-        onCloseFind={() => setFindOpen(false)}
-        onFindLaunch={(path, host, port) => {
-          setFindOpen(false);
-          selectHost(host);
-          setLaunch({ type: "exploit", path, host, port });
-        }}
-        onCloseLogin={() => setLoginHosts([])}
-        onClosePivot={() => setPivotSid(undefined)}
-        onScanFromPivot={(subnet) => { setPivotSid(undefined); setScanTarget(subnet); setScan("services"); }}
-        onCloseScan={() => { setScan(null); setScanTarget(undefined); }}
-        onConfigureScan={(module, target) => {
-          setScan(null);
-          setLaunch({ type: "auxiliary", path: module, host: target });
-        }}
-        onCloseWorkspaceCreate={() => setWorkspaceCreateOpen(false)}
-        onSwitchWorkspace={(name) => void switchWorkspace(name)}
-        onCloseAbout={() => setShowAbout(false)}
-        onCloseKeys={() => setShowKeys(false)}
-        onOperatorDraft={setOperatorDraft}
-        onCommitOperator={commitOperator}
-        onCloseTeamDisconnect={() => setConfirmTeamDisconnect(false)}
-        onConfirmTeamDisconnect={() => {
-          setConfirmTeamDisconnect(false);
-          void ws.command("disconnect").catch(() => {});
-        }}
-      />
+      <AppModals ctrl={{
+        modal, open: openModal, close: closeModal,
+        selectedHost, selectedHosts: selectedHostList, rhostsPrefill,
+        switchingOperator, operatorBusy, operatorDraft, setOperatorDraft, commitOperator, cancelOperator,
+        onPaletteAction: runPaletteAction,
+        onSelectHost: (addr, reveal) => { if (reveal) setNbMax(false); selectHost(addr); if (reveal) setStage("topo"); },
+        onInteract: openInteract,
+        onSwitchWorkspace: (name) => void switchWorkspace(name),
+      }} />
 
-      <Splitter area="lsp" onDelta={resizeLeft} onEnd={savePanels} />
-      <Splitter area="rsp" onDelta={resizeRight} onEnd={savePanels} />
-      <Splitter area="nsp" onDelta={resizeNotebook} onEnd={savePanels} />
-
+      <Splitter area="lsp" onDelta={(dx) => setPanels(p => ({ ...p, left: clamp(p.left + dx, 200, 560) }))} onEnd={savePanels} />
+      <Splitter area="rsp" onDelta={(dx) => setPanels(p => ({ ...p, right: clamp(p.right - dx, 250, 640) }))} onEnd={savePanels} />
+      <Splitter area="nsp" onDelta={(_dx, dy) => setPanels(p => ({ ...p, nb: clampNotebook(p.nb - dy, window.innerHeight) }))} onEnd={savePanels} />
       <ContextMenuRoot />
     </div>
   );

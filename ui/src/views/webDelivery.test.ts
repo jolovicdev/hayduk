@@ -23,6 +23,10 @@ describe("webDeliveryReady", () => {
     expect(webDeliveryReady({ ...base, payload: "" })).toBe(false);
     expect(webDeliveryReady({ ...base, lhost: "  " })).toBe(false);
     expect(webDeliveryReady({ ...base, lport: "0" })).toBe(false);
+    expect(webDeliveryReady({ ...base, lport: "65536" })).toBe(false);
+    expect(webDeliveryReady({ ...base, lport: "4444.5" })).toBe(false);
     expect(webDeliveryReady({ ...base, srvPort: "abc" })).toBe(false);
+    expect(webDeliveryReady({ ...base, srvPort: "-1" })).toBe(false);
+    expect(webDeliveryReady({ ...base, srvPort: "70000" })).toBe(false);
   });
 });

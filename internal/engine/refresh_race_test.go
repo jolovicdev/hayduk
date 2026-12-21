@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jolovicdev/go-msf/v2"
+	"github.com/jolovicdev/hayduk/internal/msfrpc"
 	"github.com/jolovicdev/hayduk/internal/protocol"
 )
 
@@ -26,7 +26,7 @@ func TestStalledRefreshCannotRevertNewerState(t *testing.T) {
 	var calls atomic.Int32
 	parked := make(chan struct{})
 	release := make(chan struct{})
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		if calls.Add(1) == 2 {
 			close(parked)
 			<-release
@@ -41,6 +41,7 @@ func TestStalledRefreshCannotRevertNewerState(t *testing.T) {
 	if err := e.Connect(context.Background(), protocol.ConnectParams{}); err != nil {
 		t.Fatal(err)
 	}
+	e.requestRefresh()
 	select {
 	case <-parked:
 	case <-time.After(5 * time.Second):
@@ -48,7 +49,7 @@ func TestStalledRefreshCannotRevertNewerState(t *testing.T) {
 	}
 
 	// the data ripens while the loop's sweep is stalled mid-read
-	fake.set(gomsf.DbHosts, func(args ...interface{}) (interface{}, error) {
+	fake.set(msfrpc.DbHosts, func(args ...interface{}) (interface{}, error) {
 		return host("Ubuntu 22.04"), nil
 	})
 	var wg sync.WaitGroup

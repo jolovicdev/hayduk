@@ -186,3 +186,169 @@ func TestOpenRejectsEmptyDir(t *testing.T) {
 		t.Fatal("empty data dir accepted")
 	}
 }
+
+func TestLoadEventsNilAndInvalidLimit(t *testing.T) {
+	var nilStore *Store
+	if got := nilStore.Dir(); got != "" {
+		t.Fatalf("nil Dir() = %q, want empty", got)
+	}
+	if evs, err := nilStore.LoadEvents(10); err != nil || evs != nil {
+		t.Fatalf("nil LoadEvents = (%v, %v), want (nil, nil)", evs, err)
+	}
+	st := openTestStore(t)
+	if evs, err := st.LoadEvents(0); err != nil || evs != nil {
+		t.Fatalf("limit=0 LoadEvents = (%v, %v), want (nil, nil)", evs, err)
+	}
+}
+
+func TestLoadEventsSkipsOversizedLine(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, eventsFileName)
+	big := make([]byte, maxEventLineBytes+128)
+	for i := range big {
+		big[i] = 'a'
+	}
+	content := `{"seq":1,"level":"info","text":"before"}` + "\n" +
+		`{"seq":2,"level":"info","text":"` + string(big) + `"}` + "\n" +
+		`{"seq":3,"level":"info","text":"after"}` + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	events, err := st.LoadEvents(10)
+	if err != nil {
+		t.Fatalf("LoadEvents failed on oversized line: %v", err)
+	}
+	if len(events) != 2 || events[0].Text != "before" || events[1].Text != "after" {
+		t.Fatalf("events = %+v, want [before, after]", events)
+	}
+}
+
+func TestLoadEventsRingBufferExactCapacity(t *testing.T) {
+	dir := t.TempDir()
+	rot := `{"seq":1,"level":"info","text":"e1"}` + "\n" +
+		`{"seq":2,"level":"info","text":"e2"}` + "\n"
+	cur := `{"seq":3,"level":"info","text":"e3"}` + "\n" +
+		`{"seq":4,"level":"info","text":"e4"}` + "\n" +
+		`{"seq":5,"level":"info","text":"e5"}` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, rotatedEventsName), []byte(rot), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, eventsFileName), []byte(cur), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	events, err := st.LoadEvents(3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 3 || cap(events) != 3 {
+		t.Fatalf("len=%d cap=%d, want 3/3", len(events), cap(events))
+	}
+	if events[0].Seq != 3 || events[1].Seq != 4 || events[2].Seq != 5 {
+		t.Fatalf("unexpected sequence: %+v", events)
+	}
+}
+
+func TestEventLogRotationErrorBacksOff(t *testing.T) {
+	old := maxEventFileSize
+	maxEventFileSize = 100
+	t.Cleanup(func() { maxEventFileSize = old })
+
+	dir := t.TempDir()
+	// Make events.jsonl.1 a non-empty directory so os.Rename fails.
+	blocker := filepath.Join(dir, rotatedEventsName)
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(blocker, "keep"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for i := int64(1); i <= 5; i++ {
+		st.AppendEvent(testEvent(i, fmt.Sprintf("backoff test event %d", i)))
+	}
+	flushErr := st.Flush()
+	if flushErr == nil {
+		t.Fatal("expected rotation error from Flush()")
+	}
+	st.events.writeMu.Lock()
+	backoff := st.events.rotateBackoff
+	st.events.writeMu.Unlock()
+	if backoff <= maxEventFileSize {
+		t.Fatalf("expected rotateBackoff > %d, got %d", maxEventFileSize, backoff)
+	}
+}
+
+func TestLoadEventsConcurrentWithRotation(t *testing.T) {
+	old := maxEventFileSize
+	maxEventFileSize = 450
+	t.Cleanup(func() { maxEventFileSize = old })
+
+	st := openTestStore(t)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := int64(1); i <= 60; i++ {
+			st.AppendEvent(testEvent(i, fmt.Sprintf("concurrent event %d", i)))
+			if i%10 == 0 {
+				_ = st.Flush()
+			}
+		}
+	}()
+	for i := 0; i < 40; i++ {
+		if _, err := st.LoadEvents(5); err != nil {
+			t.Fatalf("concurrent LoadEvents: %v", err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	<-done
+	if err := st.Flush(); err != nil {
+		t.Fatalf("final flush: %v", err)
+	}
+	events, err := st.LoadEvents(5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 5 || events[len(events)-1].Seq != 60 {
+		t.Fatalf("events = %+v, want 5 events ending at seq 60", events)
+	}
+}
+
+func TestWriteJSONAtomicCleansTempAndSets0600(t *testing.T) {
+	st := openTestStore(t)
+	if err := st.SaveRanks(map[string]string{"a/b": "excellent"}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(st.Dir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".tmp" {
+			t.Fatalf("stale temp file left behind: %s", e.Name())
+		}
+	}
+	info, err := os.Stat(filepath.Join(st.Dir(), ranksFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("ranks.json perm = %04o, want 0600", info.Mode().Perm())
+	}
+}
