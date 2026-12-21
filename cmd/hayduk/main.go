@@ -26,7 +26,7 @@ const (
 	errTeamLoopback = "--team needs a non-loopback --listen bind; operators connect from other machines"
 )
 
-var version = "1.1.0"
+var version = "1.5.0"
 
 func main() {
 	if err := run(); err != nil {
